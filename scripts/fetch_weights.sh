@@ -13,6 +13,7 @@
 #   musicgen-small  seamless-m4t-unity-small  openvoice-v2  smolvlm-256m-instruct
 #   pocket-tts  moonshine-tiny  depth-anything-v2-small  stable-audio-open-small
 #   functiongemma-270m-it  bonsai (Q1_0 1-bit; fetches 8B + 4B + 1.7B + tokenizer)
+#   bonsai-27b (Q1_0 1-bit VLM)  bonsai-2-5-27b (ternary Q2_0, 6.4 GB)
 #   magenta-realtime-2
 #
 # Per model, this fetches the base set the runtime needs:
@@ -42,7 +43,7 @@ HF_BRANCH="${HF_BRANCH:-main}"
 HF_BASE="https://huggingface.co/${HF_REPO}/resolve/${HF_BRANCH}"
 
 
-MODELS=(granite-4-0-350m lfm2-5-350m lfm2-5-vl-450m smolvlm-256m-instruct mamba-130m mamba2-130m qwen2-5-0-5b smollm2-135m-instruct whisper-tiny kokoro-82m pocket-tts musicgen-small seamless-m4t-unity-small openvoice-v2 functiongemma-270m-it moonshine-tiny depth-anything-v2-small stable-audio-open-small bonsai bonsai-27b magenta-realtime-2)
+MODELS=(granite-4-0-350m lfm2-5-350m lfm2-5-vl-450m smolvlm-256m-instruct mamba-130m mamba2-130m qwen2-5-0-5b smollm2-135m-instruct whisper-tiny kokoro-82m pocket-tts musicgen-small seamless-m4t-unity-small openvoice-v2 functiongemma-270m-it moonshine-tiny depth-anything-v2-small stable-audio-open-small bonsai bonsai-27b bonsai-2-5-27b magenta-realtime-2)
 BASE_FILES=(model.fp16.bin model.fp16.meta.json tokenizer.json tokenizer_vocab.bin)
 # whisper-tiny + moonshine-tiny (ASR), musicgen-small (text→music),
 # seamless-m4t-unity-small (speech translation) and functiongemma-270m-it
@@ -213,6 +214,27 @@ fetch_one() {
       curl --location --continue-at - --fail-with-body --progress-bar \
            --retry 3 --retry-delay 5 \
            --output "${weights_dir}/${f}" "${HF_BASE}/bonsai-27b-q1/${f}"
+    done
+    echo "    done — total $(du -sh "${weights_dir}" | awk '{print $1}')"
+    return 0
+  fi
+
+  # Bonsai-2.5-27B: Prism's TERNARY release (Q2_0 repacked base-3, 1.875 bit/weight)
+  # of the same qwen35 hybrid. Own runtime and own format: model.tqb + tokenizer.tkb,
+  # plus its own 0.6 GB vision tower (vision.nnb — NOT the bonsai-27b one, the weights
+  # differ). BONSAI25_NO_VISION=1 skips the tower. BONSAI25_MTP=1 also fetches mtp.tqb, the optional
+  # 0.24 GB MTP draft head (speculative decoding). Resident-only: Adreno 8xx with ~6.4 GB of GPU memory.
+  if [ "${model}" = "bonsai-2-5-27b" ]; then
+    echo ">>> bonsai-2-5-27b (ternary Q2_0, qwen35 hybrid — 6.4 GB text + 0.6 GB vision)"
+    local _b25=(model.tqb tokenizer.tkb)
+    [ -z "${BONSAI25_NO_VISION:-}" ] && _b25+=(vision.nnb)
+    [ -n "${BONSAI25_MTP:-}" ] && _b25+=(mtp.tqb)
+    local f
+    for f in "${_b25[@]}"; do
+      echo "    ${f}"
+      curl --location --continue-at - --fail-with-body --progress-bar \
+           --retry 3 --retry-delay 5 \
+           --output "${weights_dir}/${f}" "${HF_BASE}/bonsai-2-5-27b-q2/${f}"
     done
     echo "    done — total $(du -sh "${weights_dir}" | awk '{print $1}')"
     return 0

@@ -1,5 +1,5 @@
 # adreno-llms 📱⚡ Lightning-fast inference on Qualcomm Adreno 6xx GPUs
-> Autonomous kernel generation for Android embedded targets. Built by **NNOpt** — contact a8nova@gmail.com for early access.
+> Autonomous kernel generation for Android embedded targets. Built by **[NNOpt](https://nnopt.dev)** — visit [nnopt.dev](https://nnopt.dev) for early access.
 
 ### **📲 Try it now:** [Edgi on Google Play](https://play.google.com/store/apps/details?id=com.edgi.app) — the full multimodal stack in one app, running fully on-device.
 
@@ -66,6 +66,7 @@ Workload: `"Describe this image."` + sample JPEG. TTFT includes image preprocess
 | [LFM2.5-VL-450M](src/models/lfm2-5-vl-450m/) | fp16 | 450M | SigLIP-2 (12L bidir) + LFM2 hybrid (conv+attn) | 47.6 | **10.00** | 128.6 | 2197 | Multi-tile (up to 10× 512² + thumb); 1797-token prompt; bidir attn dominates TTFT |
 | [LFM2.5-VL-450M](src/models/lfm2-5-vl-450m/) | **int8** | 450M | SigLIP-2 (12L bidir) + LFM2 hybrid (conv+attn) | 46.4 | 9.7 | 130.4 | **2071** | Per-row symmetric; -50% disk; matches PyTorch fp32 ref byte-for-byte (first 7 tokens) |
 | [Bonsai-27B](src/models/bonsai-27b/) | **Q1_0** | 27B | Qwen3-VL tower + qwen35 hybrid (48 Gated-DeltaNet + 16 attn) | 9.7 | **8.0** | 21.1 | 3959 | Largest model in the repo by 3×; 1.125 bit/weight, never dequantized; 3.6 GB resident so **Adreno 8xx only**. Vision tower cosine 1.000000 vs `transformers`. 128 image tokens, measured on Adreno 840 2026-07-28 |
+| [Bonsai-2.5-27B](src/models/bonsai-2-5-27b/) | **ternary Q2_0** | 27B | Qwen3-VL tower + qwen35 hybrid (48 Gated-DeltaNet + 16 attn) | 25.6 | **9.33** (13.21 with MTP) | 3.01 | 5798 | Ternary weights repacked base-3 (1.875 bit/weight), never dequantized; int8 dot product vs Q8_0 activations; token-exact vs llama.cpp on the goldens and on a full-resolution photo; own 0.6 GB vision tower; context up to 16k; optional MTP draft head (`mtp.tqb`, speculative decoding, same tokens; peak 6309 MB with it). 6.4 GB resident so **Adreno 8xx only**. Text prompt (77 tokens) + 128 new, measured on Adreno 840 (Galaxy S26+) 2026-12-02 |
 
 
 ### Text-to-speech
@@ -224,7 +225,7 @@ The OpenCL kernels in this repo are **tuned for the exact model dimensions shipp
 
 For MMS-TTS this isn't a concern — all ~1100 language checkpoints share the same VITS architecture and parameter count; only the weights differ.
 
-For decoder-only LMs and vision-language models, each model size needs its own kernel tuning pass. If you want optimized kernels for a model size not currently in the repo, reach out: **a8nova@gmail.com**.
+For decoder-only LMs and vision-language models, each model size needs its own kernel tuning pass. If you want optimized kernels for a model size not currently in the repo, reach out at **[nnopt.dev](https://nnopt.dev)**.
 
 ## 🤝 Contributing
 
