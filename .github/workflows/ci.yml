@@ -30,6 +30,7 @@ jobs:
         model:
           - bonsai
           - bonsai-27b
+          - bonsai-2-5-27b
           - depth-anything-v2-small
           - functiongemma-270m-it
           - granite-4-0-350m
@@ -77,7 +78,7 @@ jobs:
         run: |
           m="${{ matrix.model }}"
           case "$m" in
-            bonsai|bonsai-27b)
+            bonsai|bonsai-27b|bonsai-2-5-27b)
               bin=$(find "src/models/$m/build" -maxdepth 1 -type f -name '*_inference' | head -1) ;;
             *)
               bin=$(find "src/models/$m/build/fp16" -maxdepth 1 -type f -name '*_inference_fp16' | head -1) ;;
