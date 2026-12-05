@@ -244,8 +244,10 @@ set(SOURCES
 
 # Main inference binary
 add_executable(functiongemma_270m_it_inference ${SOURCES})
+# ../../common: nnopt_grammar.h (constrained decoding shared with bonsai-2-5-27b and lfm2-5-350m)
 target_include_directories(functiongemma_270m_it_inference PRIVATE
     src/
+    ${CMAKE_SOURCE_DIR}/../../common
     src/layers/
     src/submodels/
     src/third_party/

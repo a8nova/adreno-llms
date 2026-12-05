@@ -285,7 +285,7 @@ bool Tokenizer::load(const std::string& vocab_path) {
 // Gemma / Phi.
 static bool sentencepiece_metaspace_active() {
     for (const auto& step : kDecoderChain) {
-        if ((step.type == "Metaspace") || (step.type == "Replace" && step.from == "â")) {
+        if ((step.type == "Metaspace") || (step.type == "Replace" && step.from == "\xE2\x96\x81")) {
             return true;
         }
     }
@@ -293,14 +293,12 @@ static bool sentencepiece_metaspace_active() {
 }
 
 static std::string sentencepiece_preprocess(const std::string& text) {
-    // Convention: prepend "▁" to the start of the string, and replace every
-    // ASCII space with "▁". Internal whitespace runs collapse to one "▁"
-    // each. The token vocab carries entries like "▁The"; this transform
-    // makes greedy-longest-match find them.
-    static const char kSpaceMarker[] = "â"; // UTF-8 for U+2581
+    // Gemma 3's normalizer (tokenizer.json): every ASCII space becomes "▁" (U+2581). No dummy prefix: the HF
+    // reference encodes "The teacher" as [The, ▁teacher] (ids 818, 9800), so nothing is prepended. (The marker
+    // used to be a double-encoded U+2581, which made this whole step a no-op and dropped every space.)
+    static const char kSpaceMarker[] = "\xE2\x96\x81";
     std::string out;
     out.reserve(text.size() + 4);
-    out.append(kSpaceMarker);
     for (size_t i = 0; i < text.size(); i++) {
         if (text[i] == ' ') {
             out.append(kSpaceMarker);

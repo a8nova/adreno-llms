@@ -92,6 +92,27 @@ If you also want a per-kernel GPU-time breakdown (slows down runs ~10%):
 NNOPT_DTYPE=fp16 NNOPT_QUANT=q4 NNOPT_KERNEL_PROFILE=1 ./scripts/run_android.sh "Hi" 32 --temperature 0
 ```
 
+## Warm mode and constrained decoding
+
+`--serve` keeps the model loaded and answers requests on stdin (the protocol Edgi uses):
+`GEN <max> <temp> <top_k> <top_p> <rep_pen> <sys_bytes> <prompt_bytes> <use_history>` followed by the system and
+prompt bytes; the reply streams on stdout and ends with a `0x1E` byte.
+
+For agents, a line in place of a `GEN` header arms a grammar for the **next** request only (shared code in
+[`src/common/nnopt_grammar.h`](../../common/nnopt_grammar.h), full protocol in
+[docs/AGENT_PROTOCOL.md](../../../docs/AGENT_PROTOCOL.md)):
+
+| stdin line | effect |
+|---|---|
+| `/grammar choices ["yes","no"]` | the next reply is exactly one of the strings |
+| `/grammar json <schema>` | the next reply is compact JSON of that shape (object, array, string, integer, number, boolean, null, enum, const) |
+| `/grammar off` | drop an armed grammar |
+
+A `/grammar` line gets no reply and no `0x1E`; stderr says `GRAMMAR_READY …` or `GRAMMAR_ERROR …`, and after the
+constrained reply `GRAMMAR_DONE ok …` or `GRAMMAR_DONE incomplete …`. The logits are masked before sampling, so
+any temperature works (that reply skips the GPU-argmax fast path). `<max>` is the token budget: a value that
+would run past it (a long string) is closed in time.
+
 ## Performance — Razr 2020 / Adreno 620 (full breakdown)
 
 Greedy (`--temperature 0`), seed 42, prompt `"Hello, I am a language model"`, 32-token generation, 3-run warm median measured 2026-05-16.

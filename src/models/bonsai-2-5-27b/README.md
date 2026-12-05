@@ -108,6 +108,26 @@ llama.cpp `a9d27ac`'s (`reference/vision/expected.txt`).
 | `BONSAI_MTP_DRAFTS=N` | drafts per verify pass, 1..3 (default 1: measured best on the S26+) |
 | `BONSAI_MTP_BENCH=off,1,2,3` | one-shot: decode the same prefilled prompt once per variant, print ms/token and whether the tokens match |
 | `BONSAI_ATTN_SELFTEST=1`, `BONSAI_ATTN_CHECK=d1,d2,…`, `BONSAI_DEPTH_BENCH=d1,d2,…` | on-device checks: split vs exact on random data; split vs exact logits at those depths of a real prompt; decode/prefill speed at those KV depths |
+| `BONSAI_RATE=N` (or `NNOPT_RATE`) | warm session: start with a speed cap of N tokens a second (0 = uncapped, the default); `/rate N` changes it live, mid-reply |
+| `BONSAI_RATE_WINDOW_MS=N` | how far the cap's schedule may trail the clock, i.e. how much a slow step can be caught up (default 500) |
+| `BONSAI_GPU_YIELD=1` | warm session: GPU-idle gaps between layers so the screen keeps drawing while the model runs (`/yield on\|off` live). Not `NNOPT_GPU_YIELD`: Edgi sets that for every engine |
+| `NNOPT_GPU_YIELD_LAYERS=N`, `NNOPT_GPU_YIELD_MS=N` | yield every N layers (default 4) for N ms (default 4) |
+| `NNOPT_RATE_LOG=1\|2` | `[rate]` lines every 10 s; 2 also prints `[tok] <epoch ms>` per token (measurements) |
+
+Warm-session commands for agents (all in [docs/AGENT_PROTOCOL.md](../../../docs/AGENT_PROTOCOL.md)):
+
+| stdin | effect |
+|---|---|
+| `/rate <tok/s>` | speed cap from now on, applied mid-reply; 0 = uncapped. MTP bursts are spaced out; Stop ends a wait at once |
+| `/yield on\|off` | the GPU yield above, live |
+| `/grammar choices ["a","b"]` | the next reply is exactly one of the strings |
+| `/grammar json <schema>` | the next reply is compact JSON of that shape (object, array, string, integer, number, boolean, null, enum, const) |
+| `/grammar off` | drop an armed grammar |
+
+A `/grammar` reply has no reasoning block and no MTP (plain decoding with the logits masked on the host), whatever
+`/think` and `/mtp` say; `/params` sets its token budget, and a reply that would run past it is steered to close
+its value in time. stderr: `GRAMMAR_READY …` / `GRAMMAR_ERROR …` at once, `GRAMMAR_DONE ok|incomplete …` after
+the reply.
 
 ## Known limits
 
