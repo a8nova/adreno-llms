@@ -219,7 +219,8 @@ set(SOURCES
 
 # Main inference binary
 add_executable(LFM2.5_350M_Base_inference ${SOURCES})
-target_include_directories(LFM2.5_350M_Base_inference PRIVATE src/ src/layers/)
+# ../../common: nnopt_grammar.h (constrained decoding shared with bonsai-2-5-27b and functiongemma-270m-it)
+target_include_directories(LFM2.5_350M_Base_inference PRIVATE src/ src/layers/ ${CMAKE_SOURCE_DIR}/../../common)
 # Suffix the binary with NNOPT_BIN_SUFFIX so fp32 (<name>_inference) and fp16
 # (<name>_inference_fp16) coexist on the device side-by-side.
 set_target_properties(LFM2.5_350M_Base_inference PROPERTIES

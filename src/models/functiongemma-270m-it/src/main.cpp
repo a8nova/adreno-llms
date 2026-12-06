@@ -46,6 +46,7 @@
 #include "version.h"
 #include "benchmark.h"  // BenchmarkTimer + NNOPT_BENCH_FIRST_TOKEN — see prefill/decode call sites below
 #include "profiler.h"   // KernelProfiler::dump_summary — dormant unless NNOPT_PROFILE=1.
+#include "nnopt_grammar.h"   // src/common: constrained decoding shared with the other text engines
 
 
 
@@ -58,6 +59,13 @@
 #include <cstring>
 #include <cstdlib>
 #include <chrono>
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
 
 // Read prompt input ids from a binary file (int32 little-endian) when the
 // caller passes \`--token-ids /path/to/test_input_ids.bin\`. This path is
@@ -82,6 +90,158 @@ static bool read_input_ids_bin(const std::string& path, std::vector<int32_t>& ou
     return f.good() || f.eof();
 }
 
+// ── Warm serve mode (--serve, alias --interactive) ──────────────────────────────────────────────────────────
+// Load once, then a read-command loop on stdin in the style of bonsai-2-5-27b's warm session:
+//   "/system <n>\n<n bytes>\n"   developer turn for the following messages (FunctionGemma's function declarations)
+//   "/msg <n>\n<n bytes>\n"      a message that may span lines; the reply follows at once
+//   "/params <maxTokens>"        reply cap (default 256)
+//   "/grammar choices <JSON array>" | "/grammar json <schema>" | "/grammar off"
+//                                constrain the NEXT reply (src/common/nnopt_grammar.h; docs/PROTOCOL.md)
+//   "/newchat"                   forget the /system text
+//   "/quit"                      exit
+//   "<line>"                     one-line message; the reply streams on stdout
+//   byte 0x18                    Stop: end the reply now and stay loaded
+//   stderr: "SERVE_READY stop" once loaded; "✓ turn" after every reply (with BENCHMARK lines); for /grammar
+//   "GRAMMAR_READY <what>" or "GRAMMAR_ERROR <why>" at once and "GRAMMAR_DONE ok|incomplete ..." after the reply.
+// Every message is its own conversation (developer turn if any, user turn, model turn): a router call needs no
+// history. Greedy decoding (GPU argmax); a /grammar reply reads the logits row and masks it before the argmax.
+namespace serve {
+enum Kind { CMD, SYSTEM, MSG, PROMPT, END };
+struct Cmd { Kind k; std::string line, payload; };
+static std::deque<Cmd> q;
+static std::mutex mu;
+static std::condition_variable cv;
+static std::atomic<bool> stop_flag{false};
+
+static void reader() {
+    std::string acc;
+    long need = -1;
+    Cmd pending{CMD, "", ""};
+    char buf[4096];
+    auto push = [](Cmd c) { { std::lock_guard<std::mutex> l(mu); q.push_back(std::move(c)); } cv.notify_one(); };
+    for (;;) {
+        const ssize_t r = read(0, buf, sizeof buf);
+        if (r <= 0) break;
+        for (ssize_t i = 0; i < r; ++i) {
+            if (buf[i] == 0x18) { stop_flag = true; continue; }
+            acc.push_back(buf[i]);
+        }
+        for (;;) {
+            if (need >= 0) {
+                if ((long)acc.size() < need + 1) break;
+                pending.payload = acc.substr(0, need);
+                acc.erase(0, need + 1);
+                need = -1;
+                push(pending);
+                continue;
+            }
+            const size_t nl = acc.find('\n');
+            if (nl == std::string::npos) break;
+            std::string line = acc.substr(0, nl);
+            acc.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            long n = -1;
+            if (line.rfind("/system ", 0) == 0) { n = atol(line.c_str() + 8); pending = {SYSTEM, line, ""}; }
+            else if (line.rfind("/msg ", 0) == 0) { n = atol(line.c_str() + 5); pending = {MSG, line, ""}; }
+            if (n >= 0 && n < (1 << 22)) { need = n; continue; }
+            push({!line.empty() && line[0] == '/' ? CMD : PROMPT, line, ""});
+        }
+    }
+    push({END, "", ""});
+}
+static Cmd pop() {
+    std::unique_lock<std::mutex> l(mu);
+    cv.wait(l, [] { return !q.empty(); });
+    Cmd c = std::move(q.front());
+    q.pop_front();
+    return c;
+}
+
+static int main_loop(Model& model, Tokenizer& tok) {
+    constexpr int BOS = 2, EOS = 1, START_OF_TURN = 105, END_OF_TURN = 106;
+    nnopt_grammar::Constraint grammar;
+    nnopt_grammar::Vocab gvocab;   // token id -> output bytes, built at the first /grammar
+    std::string system;
+    int n_gen = 256;
+    std::thread(reader).detach();
+    std::cerr << "SERVE_READY stop" << std::endl;
+    auto enc = [&](std::vector<int32_t>& ids, const std::string& s) {   // text without the BOS encode() adds
+        const std::vector<int32_t> e = tok.encode(s);
+        ids.insert(ids.end(), e.begin() + (e.empty() || e[0] != BOS ? 0 : 1), e.end());
+    };
+    for (;;) {
+        Cmd c = pop();
+        if (c.k == END) break;
+        if (c.k == SYSTEM) { system = c.payload; continue; }
+        std::string msg;
+        if (c.k == CMD) {
+            const std::string& l = c.line;
+            if (l.rfind("/grammar", 0) == 0) {
+                if (!gvocab.ready) {
+                    gvocab.build(tok.vocab_size(), [&](int i) { return tok.decode({i}); },
+                                 [&](int i) { return i <= 3 || nnopt_grammar::looks_special(tok.decode({i})); },
+                                 {END_OF_TURN, EOS});
+                }
+                std::string m;
+                const bool ok = grammar.command(l.size() > 9 ? l.substr(9) : "", &m);
+                std::cerr << (ok ? "GRAMMAR_READY " : "GRAMMAR_ERROR ") << m << std::endl;
+                continue;
+            }
+            if (l.rfind("/params ", 0) == 0) { const int v = atoi(l.c_str() + 8); if (v > 0) n_gen = v; continue; }
+            if (l == "/newchat") { system.clear(); continue; }
+            if (l == "/quit") break;
+            msg = l;   // an unknown "/..." line is a message, as in bonsai-2-5-27b
+        } else msg = c.k == MSG ? c.payload : c.line;
+
+        std::vector<int32_t> ids{BOS};
+        if (!system.empty()) { ids.push_back(START_OF_TURN); enc(ids, "developer\n" + system); ids.push_back(END_OF_TURN); enc(ids, "\n"); }
+        ids.push_back(START_OF_TURN); enc(ids, "user\n" + msg); ids.push_back(END_OF_TURN); enc(ids, "\n");
+        ids.push_back(START_OF_TURN); enc(ids, "model\n");
+
+        const bool constrained = grammar.begin_reply(n_gen);
+        nnopt_set_greedy_argmax(constrained ? 0 : 1);   // a constrained reply needs the logits row
+        stop_flag = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point t_first = t0;
+        int produced = 0, pos = 0, last = -1;
+        std::string why = "length";
+        for (int step = 0; step < n_gen; ++step) {
+            std::vector<float> logits;
+            if (step == 0) { logits = model.forward(ids, 0); pos = (int)ids.size(); }
+            else { logits = model.forward(std::vector<int32_t>{last}, pos); ++pos; }
+            int next;
+            if (constrained) {
+                if (logits.empty()) { why = "error"; break; }
+                grammar.mask(logits.data(), (int)logits.size(), gvocab);
+                next = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+                grammar.accept(next, gvocab);
+            } else {
+                next = logits.empty() ? nnopt_get_argmax_token()
+                                      : (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+            }
+            if (step == 0) t_first = std::chrono::steady_clock::now();
+            if (next == END_OF_TURN || next == EOS || next < 0) { why = next < 0 ? "error" : "stop"; break; }
+            if (stop_flag) { why = "user stop"; break; }
+            const std::string piece = tok.decode({next});
+            std::cout << piece << std::flush;
+            ++produced; last = next;
+            if (constrained && grammar.finished()) { why = "stop"; break; }   // only EOS could follow
+        }
+        const auto t_end = std::chrono::steady_clock::now();
+        auto secs = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double>(b - a).count();
+        };
+        std::cout << std::flush;
+        if (constrained) std::cerr << grammar.end_reply() << "\n";
+        std::cerr << "[serve] turn: " << ids.size() << " prompt tokens, " << produced << " tokens, " << why << "\n";
+        std::cerr << "BENCHMARK time_to_first_token_sec: " << secs(t0, t_first) << "\n";
+        if (produced > 1) std::cerr << "BENCHMARK decode_tokens_per_sec: " << (produced - 1) / std::max(1e-9, secs(t_first, t_end)) << "\n";
+        std::cerr << "\xE2\x9C\x93 turn" << std::endl;
+    }
+    return 0;
+}
+}  // namespace serve
+
 int main(int argc, char** argv) {
     // Arm the crash handler FIRST — on SIGSEGV/SIGABRT/SIGBUS it prints the
     // last NNOPT_CHECKPOINT, a backtrace, and the GPU-mem allocation log so a
@@ -96,6 +256,7 @@ int main(int argc, char** argv) {
     std::string prompt = "The teacher worked at the ";
     int max_new_tokens = 16;
     std::string token_ids_path;
+    bool serve_mode = false;   // --serve / --interactive: warm read-command loop (namespace serve)
 
     SamplerConfig sampler_config;
     sampler_config.temperature = 0.0f;          // greedy by default — matches PyTorch reference
@@ -107,7 +268,9 @@ int main(int argc, char** argv) {
         int positional = 0;
         for (int i = 1; i < argc; i++) {
             const std::string a = argv[i];
-            if (a == "--token-ids" && i + 1 < argc) {
+            if (a == "--serve" || a == "--interactive") {
+                serve_mode = true;
+            } else if (a == "--token-ids" && i + 1 < argc) {
                 token_ids_path = argv[++i];
 
             } else if (a == "--temperature" && i + 1 < argc) {
@@ -249,6 +412,11 @@ int main(int argc, char** argv) {
 
 
 
+
+    if (serve_mode) {
+        if (!tokenizer_ok) { NNOPT_ERROR("--serve needs weights/tokenizer_vocab.bin"); return 1; }
+        return serve::main_loop(model, tok);
+    }
 
     // Prefer test_input_ids.bin (deterministic) over re-encoding the prompt.
     // The reference's "generated_text" field is computed from these EXACT

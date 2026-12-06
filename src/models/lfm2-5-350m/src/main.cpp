@@ -10,6 +10,7 @@
 #include "debug_utils.h"
 #include "benchmark.h"
 #include "kernel_profiler.h"
+#include "nnopt_grammar.h"   // src/common: constrained decoding shared with the other text engines
 #include <iostream>
 #include <string>
 #include <cstring>
@@ -746,7 +747,14 @@ int main(int argc, char* argv[]) {
     //   "GEN <max> <temp> <top_k> <top_p> <rep_pen> <sys_nbytes> <prompt_nbytes> <use_history>\n"
     //   then system + prompt bytes; use_history=1 ⇒ read prior turns from "history.bin".
     // Reply streams to stdout, ending with a single 0x1E byte; per-reply BENCHMARK lines on stderr.
+    // Constrained decoding (docs/PROTOCOL.md): a line "/grammar choices <JSON array>", "/grammar json <schema>" or
+    // "/grammar off" instead of a GEN header arms a grammar for the NEXT request only. It is answered on stderr
+    // ("GRAMMAR_READY <what>" or "GRAMMAR_ERROR <why>") and produces no reply and no 0x1E. After the constrained
+    // reply stderr gets "GRAMMAR_DONE ok ..." or "GRAMMAR_DONE incomplete ...". Masking happens on the logits
+    // before sampling, so it works with any temperature (the GPU-argmax fast path is skipped for that reply).
     if (serve_mode) {
+        nnopt_grammar::Constraint grammar;
+        nnopt_grammar::Vocab gvocab;   // token id -> output bytes, built at the first /grammar
         std::cerr << "SERVE_READY" << std::endl;
         // Cross-request prefix cache: the KV and conv caches persist between requests, so a follow-up
         // whose prompt strictly extends the previous turn only prefills its NEW tokens (warm chat).
@@ -756,6 +764,20 @@ int main(int argc, char* argv[]) {
         std::string header;
         while (std::getline(std::cin, header)) {
             if (header.empty()) continue;
+            if (header.back() == '\r') header.pop_back();
+            if (header.rfind("/grammar", 0) == 0) {
+                if (!gvocab.ready) {
+                    constexpr int IM_END_ID = 7;
+                    gvocab.build(tokenizer.vocab_size(),
+                                 [&](int i) { return tokenizer.decode({i}); },
+                                 [&](int i) { return i <= 2 || nnopt_grammar::looks_special(tokenizer.decode({i})); },
+                                 {IM_END_ID});
+                }
+                std::string msg;
+                const bool ok = grammar.command(header.size() > 9 ? header.substr(9) : "", &msg);
+                std::cerr << (ok ? "GRAMMAR_READY " : "GRAMMAR_ERROR ") << msg << std::endl;
+                continue;
+            }
             int rq_max = 256, rq_topk = 40, rq_usehist = 0;
             float rq_temp = 0.7f, rq_topp = 0.95f, rq_rep = 1.1f;
             unsigned long rq_sysn = 0, rq_promptn = 0;
@@ -806,7 +828,13 @@ int main(int argc, char* argv[]) {
                 std::equal(cached_ids.begin(), cached_ids.end(), ids.begin())) {
                 n_past = (int)cached_ids.size();
             }
-            auto out_ids = model.generate(ids, rq_max, sc, on_token, n_past);
+            const bool constrained = grammar.begin_reply(rq_max);
+            LogitsFilter filter{
+                [&](std::vector<float>& lg) { grammar.mask(lg.data(), (int)lg.size(), gvocab); },
+                [&](int32_t t) { grammar.accept(t, gvocab); },
+                [&]() { return grammar.finished(); }};
+            auto out_ids = model.generate(ids, rq_max, sc, on_token, n_past, constrained ? &filter : nullptr);
+            if (constrained) std::cerr << grammar.end_reply() << "\n";
             // Mirror the caches: prompt + generated, minus the final (un-fed-back) token.
             cached_ids.assign(out_ids.begin(), out_ids.end());
             if (!cached_ids.empty()) cached_ids.pop_back();
