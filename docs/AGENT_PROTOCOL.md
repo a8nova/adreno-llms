@@ -121,4 +121,43 @@ turn, then `<start_of_turn>model`. Greedy.
 
 ## Measured on phones
 
-See the PR for the measurements (Galaxy S26+ for bonsai-2-5-27b, Galaxy S26 for the small models).
+Google Device Run, 2026-12-05. bonsai-2-5-27b on a Galaxy S26+, the small models on a Galaxy S26. Prompts: 20 choice
+lists and 20 JSON schemas taken from the job agent's work (is it remote, which ATS, extract salary, describe form
+fields, ...), fake data only.
+
+| | bonsai-2-5-27b | functiongemma-270m-it | lfm2-5-350m |
+|---|---|---|---|
+| `/grammar choices`, valid | 20/20 | 20/20 | 20/20 (x4 runs) |
+| `/grammar json`, valid (parsed and checked against the schema) | 20/20 | 20/20 | 20/20 (x4 runs) |
+| mask cost per token, mean (max) | 4.8 ms (27 ms) | 1.5 ms (3.1 ms) | 0.3 ms (0.9 ms) |
+| grammar reply: first token / decode | 2.7 s / 5.5 tok/s (MTP off) | 0.3 s / 44 tok/s | |
+| plain reply after the 40 grammar replies | normal (grammar does not stick) | normal | see below |
+
+- bonsai-2-5-27b goldens (one-shot path, 6 prompts x 32 tokens): identical to the reference.
+- No cost when off: same prompt, uncapped, MTP on, origin/main binary vs this one, alternated twice:
+  11.97 / 10.92 / 11.22 / 10.92 tok/s vs 11.22 / 11.31 / 11.14 / 10.70 tok/s (same spread).
+- Speed cap with MTP on, from the engine's own per-token timestamps:
+
+| cap | tokens | mean | most tokens in any 5 s | shortest gap |
+|---|---|---|---|---|
+| none | 200 | 11.05 tok/s | 62 | 0 ms (MTP pairs) |
+| 2 | 100 | 2.00 tok/s | 11 | 499 ms |
+| 3 | 150 | 3.00 tok/s | 16 | 331 ms |
+| 5 | 250 | 5.00 tok/s | 26 | 197 ms |
+
+  `/rate 2` then `/rate 5` mid-reply: 2.00 tok/s before, 5.11 tok/s after (a change of cap can let the catch-up
+  window's worth of tokens through at once). Stop during a 2 s wait at `/rate 0.5`: the wait ended at once and
+  the reply stopped (about 0.1 s from the Stop byte to the end of the reply).
+- Settings scrolling (`input swipe` loop, `dumpsys gfxinfo`, 120 Hz) while Bonsai writes an essay: janky frames
+  1.4% with no engine, 2.2% with GPU yield on, 1.8% with yield on and `/rate 3`. With the 27B loaded the phone has
+  about 0.85 GB free, and Android killed Settings in every uncapped, yield-off window we tried (2 sessions), so
+  there is no clean yield-off number from these runs. While Settings scrolls, Bonsai's speed drops (about 7 to 2.5
+  tok/s uncapped with yield; it varies with memory pressure).
+
+**lfm2-5-350m on the Galaxy S26 (not caused by this change):** the Release build (what Edgi ships) writes garbage
+on this phone at origin/main too: same output byte for byte from origin/main and from this branch, Release and
+Debug, in one A/B session. Debug builds are coherent at first but drift over a long `--serve` session. Grammar
+output is still 100% valid in every build, but the text inside it is only as good as the engine. The Convolution
+layer also never clears its rolling state when a request starts again at position 0
+(`Convolution::forward` ignores `start_pos`); clearing it did not remove the drift on the phone, so it is left for
+a separate fix.

@@ -129,6 +129,11 @@ A `/grammar` reply has no reasoning block and no MTP (plain decoding with the lo
 its value in time. stderr: `GRAMMAR_READY …` / `GRAMMAR_ERROR …` at once, `GRAMMAR_DONE ok|incomplete …` after
 the reply.
 
+Measured on a Galaxy S26+ (details in the protocol doc): the cap holds at 2.00 / 3.00 / 5.00 tok/s with MTP on;
+off, decode speed is unchanged (11.1 tok/s vs 11.3 on origin/main, within run-to-run spread); 40/40 grammar replies valid at
+2.7 s to the first token and 5.5 tok/s; Settings scrolls with 2.2% janky frames with the yield on (1.4% with no
+engine).
+
 ## Known limits
 
 - Context up to 16384 tokens. Long contexts cost speed and memory (Galaxy S26+, real text): plain decode 9.5 tok/s
