@@ -196,6 +196,36 @@ std::vector<float> mimi_decode_nonstream_pub(GpuOps& g, const std::vector<float>
     return mimi_decode_nonstream(g, lats, N);
 }
 
+// Read a 6-layer [K,V] KV dump (12 consecutive blocks of `kvbytes`) from `f` into
+// kc[]/vc[]. The writes MUST be blocking: one host buffer is reused for every fread
+// and freed on return, and a CL_FALSE write is allowed to read the host pointer any
+// time before it completes. Mali drivers do read it late, so every cached run got
+// wrong KV bytes and produced junk audio; Adreno happens to copy at enqueue. 12 x ~260 KB blocking writes cost a few ms. Returns false on a short
+// read or a failed write, leaving the KV contents undefined (caller must recompute).
+static bool load_kv_dump(GpuOps& g, FILE* f, size_t kvbytes, cl_mem* kc, cl_mem* vc) {
+    std::vector<unsigned char> buf(kvbytes);
+    for (int i = 0; i < 6; ++i) {
+        cl_mem dst[2] = {kc[i], vc[i]};
+        for (cl_mem d : dst) {
+            if (fread(buf.data(), 1, kvbytes, f) != kvbytes) {
+                NNOPT_ERROR_FMT("voice KV: short read at layer %d", i);
+                return false;
+            }
+            cl_int err = clEnqueueWriteBuffer(g.q(), d, CL_TRUE, 0, kvbytes, buf.data(), 0, nullptr, nullptr);
+            if (err != CL_SUCCESS) {
+                NNOPT_ERROR_FMT("voice KV: write to layer %d failed (%d)", i, err);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static long file_size(FILE* f) {
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    return n;
+}
+
 std::vector<float> tts_generate(GpuOps& g, int n_frames, float noise_std,
                                 const std::vector<int>& text_ids,
                                 const std::vector<float>* noise_seq,
@@ -219,18 +249,23 @@ std::vector<float> tts_generate(GpuOps& g, int n_frames, float noise_std,
     int prompt_len;
     if (voice_is_kv && !voice_path.empty()) {
         FILE* kf = fopen(voice_path.c_str(), "rb");
-        if (!kf) { NNOPT_ERROR_FMT("voice KV '%s' not found", voice_path.c_str()); return {}; }
-        fseek(kf, 0, SEEK_END); long fsz = ftell(kf); fseek(kf, 0, SEEK_SET);
-        prompt_len = (int)(fsz / (6L * 2 * 1024 * (long)es));   // 6 layers × [K,V] × 1024 × fp16
-        const size_t kvbytes = (size_t)prompt_len * 1024 * es;
-        std::vector<unsigned char> buf(kvbytes);
-        for (int i = 0; i < 6; ++i) {
-            if (fread(buf.data(), 1, kvbytes, kf) == kvbytes)
-                clEnqueueWriteBuffer(g.q(), kc[i], CL_FALSE, 0, kvbytes, buf.data(), 0, nullptr, nullptr);
-            if (fread(buf.data(), 1, kvbytes, kf) == kvbytes)
-                clEnqueueWriteBuffer(g.q(), vc[i], CL_FALSE, 0, kvbytes, buf.data(), 0, nullptr, nullptr);
+        if (!kf) {
+            NNOPT_ERROR_FMT("voice KV '%s' not found", voice_path.c_str());
+            for (int i = 0; i < 6; ++i) { g.release(kc[i]); g.release(vc[i]); }
+            return {};
         }
+        const long fsz = file_size(kf);
+        const long per_pos = 6L * 2 * 1024 * (long)es;            // 6 layers × [K,V] × 1024 × fp16
+        prompt_len = (int)(fsz / per_pos);
+        const size_t kvbytes = (size_t)prompt_len * 1024 * es;
+        bool ok = fsz > 0 && fsz % per_pos == 0 && prompt_len < CAP;
+        if (!ok) NNOPT_ERROR_FMT("voice KV '%s': bad size %ld", voice_path.c_str(), fsz);
+        ok = ok && load_kv_dump(g, kf, kvbytes, kc, vc);
         fclose(kf);
+        if (!ok) {
+            for (int i = 0; i < 6; ++i) { g.release(kc[i]); g.release(vc[i]); }
+            return {};
+        }
         fprintf(stderr, "loaded v3 voice KV (%d pos, no bos) from %s\n", prompt_len, voice_path.c_str());
     } else {
         std::vector<float> ap;
@@ -248,17 +283,22 @@ std::vector<float> tts_generate(GpuOps& g, int n_frames, float noise_std,
         const size_t kvbytes = (size_t)prompt_len * 1024 * es;
         const char* kvpath = "weights/voice_kv.bin";                                // cache the BAKED voice only
         FILE* kf = voice_path.empty() ? fopen(kvpath, "rb") : nullptr;
+        bool loaded = false;
         if (kf) {
-            std::vector<unsigned char> buf(kvbytes);
-            for (int i = 0; i < 6; ++i) {
-                if (fread(buf.data(), 1, kvbytes, kf) == kvbytes)
-                    clEnqueueWriteBuffer(g.q(), kc[i], CL_FALSE, 0, kvbytes, buf.data(), 0, nullptr, nullptr);
-                if (fread(buf.data(), 1, kvbytes, kf) == kvbytes)
-                    clEnqueueWriteBuffer(g.q(), vc[i], CL_FALSE, 0, kvbytes, buf.data(), 0, nullptr, nullptr);
-            }
+            const long fsz = file_size(kf);
+            if (fsz != (long)(12 * kvbytes))
+                NNOPT_ERROR_FMT("cached voice KV %s: size %ld, expected %zu", kvpath, fsz, 12 * kvbytes);
+            else
+                loaded = load_kv_dump(g, kf, kvbytes, kc, vc);
             fclose(kf);
-            fprintf(stderr, "loaded cached voice KV (%d frames) — skipped prime\n", prompt_len);
-        } else {
+            if (loaded) {
+                fprintf(stderr, "loaded cached voice KV (%d frames) — skipped prime\n", prompt_len);
+            } else {
+                fprintf(stderr, "discarding unusable %s, recomputing voice prime\n", kvpath);
+                remove(kvpath);
+            }
+        }
+        if (!loaded) {
             std::vector<float> bbv = g.weights().get_host_vec("flow_lm.bos_before_voice");
             std::vector<float> prime; prime.reserve(bbv.size() + ap.size());
             prime.insert(prime.end(), bbv.begin(), bbv.end());
@@ -268,17 +308,27 @@ std::vector<float> tts_generate(GpuOps& g, int n_frames, float noise_std,
             g.release(pr); g.release(apb);
             clFinish(g.q());
             if (voice_path.empty()) {
-                FILE* wf = fopen(kvpath, "wb");
+                // Write to a temp file and rename, so a run killed mid-write never
+                // leaves a truncated cache behind for the next utterance to load.
+                const std::string tmppath = std::string(kvpath) + ".tmp";
+                FILE* wf = fopen(tmppath.c_str(), "wb");
                 if (wf) {
                     std::vector<unsigned char> buf(kvbytes);
-                    for (int i = 0; i < 6; ++i) {
-                        clEnqueueReadBuffer(g.q(), kc[i], CL_TRUE, 0, kvbytes, buf.data(), 0, nullptr, nullptr);
-                        fwrite(buf.data(), 1, kvbytes, wf);
-                        clEnqueueReadBuffer(g.q(), vc[i], CL_TRUE, 0, kvbytes, buf.data(), 0, nullptr, nullptr);
-                        fwrite(buf.data(), 1, kvbytes, wf);
+                    bool wok = true;
+                    for (int i = 0; i < 6 && wok; ++i) {
+                        cl_mem src[2] = {kc[i], vc[i]};
+                        for (cl_mem s : src) {
+                            wok = wok && clEnqueueReadBuffer(g.q(), s, CL_TRUE, 0, kvbytes, buf.data(), 0, nullptr, nullptr) == CL_SUCCESS
+                                      && fwrite(buf.data(), 1, kvbytes, wf) == kvbytes;
+                        }
                     }
-                    fclose(wf);
-                    fprintf(stderr, "computed + cached voice KV → %s\n", kvpath);
+                    wok = (fclose(wf) == 0) && wok;
+                    if (wok && rename(tmppath.c_str(), kvpath) == 0) {
+                        fprintf(stderr, "computed + cached voice KV → %s\n", kvpath);
+                    } else {
+                        remove(tmppath.c_str());
+                        fprintf(stderr, "could not write voice KV cache %s (continuing uncached)\n", kvpath);
+                    }
                 }
             }
         }
