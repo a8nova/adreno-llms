@@ -1,7 +1,7 @@
 # adreno-llms 📱⚡ Lightning-fast inference on Qualcomm Adreno 6xx GPUs
 > Autonomous kernel generation for Android embedded targets. Built by **[NNOpt](https://nnopt.dev)** — visit [nnopt.dev](https://nnopt.dev) for early access.
 
-### **📲 Try it now:** [Edgi on Google Play](https://play.google.com/store/apps/details?id=com.edgi.app) — the full multimodal stack in one app, running fully on-device.
+### **📲 Try it now:** [Edgi on Google Play](https://play.google.com/store/apps/details?id=com.edgi.app&utm_source=adreno_llms_readme&utm_medium=github&utm_campaign=try_it_now): the full multimodal stack in one app, running fully on-device.
 
 
 https://github.com/user-attachments/assets/c5723e58-6bc7-4fbc-921b-59388e26f2c9
@@ -28,6 +28,18 @@ Beyond text generation, eight model types now run **fully on-device** on Adreno 
 https://github.com/user-attachments/assets/d7f1d479-bd01-4003-8a22-18a253fb0b90
 
 
+
+## 📲 Apps built on adreno-llms
+
+Want to try these models on your phone without building anything? These apps ship the engine:
+
+| App | What it runs on adreno-llms | Get it |
+|---|---|---|
+| **Edgi** (by NNOpt, the engine's authors) | The full catalog: chat (Bonsai, Qwen2.5, LFM2.5, Granite, SmolLM2), vision (SmolVLM, LFM2.5-VL, Bonsai 27B), speech to text (Whisper, Moonshine incl. Arabic), text to speech (Pocket-TTS, Kokoro, MMS-TTS), music (MusicGen, Stable Audio Open Small, Magenta RealTime 2), speech translation (SeamlessM4T), voice cloning (OpenVoice V2). Free, offline, no account. | [Google Play](https://play.google.com/store/apps/details?id=com.edgi.app&utm_source=adreno_llms_readme&utm_medium=github&utm_campaign=apps_table) |
+| **SC Kokoro** (Speech Central, Labsii Ltd) | Kokoro-82M as an Android system text-to-speech voice, weights from `a8nova/adreno-llms-weights` | [Google Play](https://play.google.com/store/apps/details?id=com.labsii.voices) · [source](https://github.com/speech-central/sc-voices-android) |
+| **LLM Hub** (timmyy123) | Magenta RealTime 2 live music on Android | [GitHub](https://github.com/timmyy123/LLM-Hub) |
+
+Shipping adreno-llms in your app? Open a PR adding a row.
 
 ## 📊 Models
 
