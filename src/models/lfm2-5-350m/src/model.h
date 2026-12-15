@@ -25,6 +25,15 @@
 using TokenCallback = std::function<void(int32_t /*new_token*/,
                                          const std::vector<int32_t>& /*all_ids*/)>;
 
+// Constrained decoding (--serve "/grammar ..."): with a filter, every step reads the full logits row (no GPU
+// argmax fast path) and calls mask(logits) before sampling, accept(token) after. finished() true after accept
+// = nothing but EOS can follow: generate() ends the reply there without another step.
+struct LogitsFilter {
+    std::function<void(std::vector<float>&)> mask;
+    std::function<void(int32_t)> accept;
+    std::function<bool()> finished;
+};
+
 class Model {
 public:
     Model(OpenCLContext& cl_ctx, Weights& weights);
@@ -63,7 +72,8 @@ public:
         // processes prompt_ids[n_past:] at start_pos=n_past. 0 = full prefill (default). The caller
         // (serve loop) guarantees prompt_ids[0..n_past-1] are byte-identical to what populated those
         // KV slots. Powers warm multi-turn chat: a follow-up only prefills its new tokens.
-        int n_past = 0
+        int n_past = 0,
+        const LogitsFilter* filter = nullptr
     );
 
 private:

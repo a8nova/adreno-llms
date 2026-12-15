@@ -53,7 +53,8 @@ add_executable(bonsai_inference
     src/third_party/stb_image_impl.cpp
 )
 target_compile_definitions(bonsai_inference PRIVATE BONSAI_VISION=1)
-target_include_directories(bonsai_inference PRIVATE src/ ${stb_SOURCE_DIR})
+# ../../common: nnopt_grammar.h (constrained decoding shared with lfm2-5-350m and functiongemma-270m-it)
+target_include_directories(bonsai_inference PRIVATE src/ ${CMAKE_SOURCE_DIR}/../../common ${stb_SOURCE_DIR})
 set_target_properties(bonsai_inference PROPERTIES OUTPUT_NAME "bonsai25_27b_inference")
 # The tower's TU keeps the flags it was verified with in bonsai-27b (per-block cosine 1.000000 vs
 # transformers). Only this file: main.cpp stays -O2 without fast-math (see above).

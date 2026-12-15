@@ -20,6 +20,14 @@ jobs:
       - name: Lint model scripts
         run: bash scripts/ci/lint_scripts.sh
 
+  # ── Host unit tests of the shared constrained-decoding header (src/common/) ──
+  grammar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: nnopt_grammar.h unit cases + random walks
+        run: CXX=g++ bash src/common/tests/run_tests.sh
+
   # ── Cross-compile every model for Android arm64 (compile/link only) ──────
   build:
     needs: lint

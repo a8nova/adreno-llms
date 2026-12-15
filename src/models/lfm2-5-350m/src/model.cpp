@@ -625,7 +625,7 @@ bool Model::forward_greedy_chained_enqueue(int start_pos) {
   return true;
 }
 
-std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int max_new_tokens, SamplerConfig sampler_config, TokenCallback on_token, int n_past) {
+std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int max_new_tokens, SamplerConfig sampler_config, TokenCallback on_token, int n_past, const LogitsFilter* filter) {
   NNOPT_CHECKPOINT("generate() started");
   Sampler sampler(sampler_config);
   auto ids = prompt_ids;
@@ -645,8 +645,10 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
   // GPU argmax fast path: pure greedy means temperature<=0 and rep_penalty==1.
   // Top-k / top-p are inapplicable at temperature=0 anyway. Anything else
   // falls back to the host-side sampler (which needs the full logits row).
+  // A logits filter (constrained decoding) needs the logits row on the host: no fast path then.
   const bool greedy_fast = (sampler_config.temperature <= 0.0f)
-                        && (sampler_config.repetition_penalty == 1.0f);
+                        && (sampler_config.repetition_penalty == 1.0f)
+                        && filter == nullptr;
 
   std::vector<int32_t> generated;
   int next_token;
@@ -656,7 +658,9 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
   } else {
     auto logits = forward(prefill_ids, /*start_pos=*/past);
     if (logits.empty()) { NNOPT_ERROR("prefill forward() returned empty logits"); return ids; }
+    if (filter) filter->mask(logits);
     next_token = sampler.sample(logits, generated);
+    if (filter) filter->accept(next_token);
   }
   ids.push_back(next_token);
   generated.push_back(next_token);
@@ -669,6 +673,7 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
     return ids;
   }
   if (on_token) on_token(next_token, ids);
+  if (filter && filter->finished()) return ids;   // the constrained value is complete: only EOS could follow
 
   // Step 10 fast path: pipelined chained decode. Embedding reads its single
   // input token directly from argmax_out_idx_ (written by the previous
@@ -752,13 +757,16 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
     } else {
       auto logits = forward(std::vector<int32_t>{next_token}, pos);
       if (logits.empty()) { NNOPT_ERROR("decode forward() returned empty logits"); break; }
+      if (filter) filter->mask(logits);
       next_token = sampler.sample(logits, generated);
+      if (filter) filter->accept(next_token);
     }
     ids.push_back(next_token);
     generated.push_back(next_token);
     // EOS check BEFORE emit (see first-token note): stop on <|im_end|> without streaming its text.
     if (sampler_config.eos_token_id >= 0 && next_token == sampler_config.eos_token_id) break;
     if (on_token) on_token(next_token, ids);
+    if (filter && filter->finished()) break;   // the constrained value is complete: only EOS could follow
   }
 
   NNOPT_CHECKPOINT("generate() complete");

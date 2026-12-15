@@ -32,6 +32,34 @@ NNOPT_DTYPE=fp16 ./scripts/run_android.sh "The teacher worked at the" 32 --tempe
 
 **Tokenizer note.** The deterministic `--token-ids` path feeds the exact reference input IDs and is bit-exact against the PyTorch reference — use it to verify correctness and reproduce the benchmark. The raw-text path uses a lightweight on-device tokenizer (BOS-prepended greedy-longest-match, not full SentencePiece unigram), so for prompts where word boundaries matter it is an approximation — completions are coherent but may differ from a reference HF tokenization.
 
+## Warm mode (`--serve`) and constrained decoding
+
+`--serve` (alias `--interactive`) loads the model once and reads commands on stdin, in the style of
+bonsai-2-5-27b's warm session (full protocol in [docs/AGENT_PROTOCOL.md](../../../docs/AGENT_PROTOCOL.md)):
+
+| stdin | effect |
+|---|---|
+| `/system <n>` + newline + n bytes | developer turn (function declarations) for the following messages |
+| `/msg <n>` + newline + n bytes | a message that may span lines; the reply follows |
+| `<one line>` | a one-line message; the reply streams on stdout |
+| `/params <maxTokens>` | reply cap (default 256) |
+| `/grammar choices ["a","b"]` | the next reply is exactly one of the strings |
+| `/grammar json <schema>` | the next reply is compact JSON of that shape |
+| `/grammar off` | drop an armed grammar |
+| `/newchat` | forget the `/system` text |
+| byte `0x18` | Stop: end the reply now, stay loaded |
+| `/quit` | exit |
+
+stderr: `SERVE_READY stop` once loaded, `✓ turn` after every reply (with `BENCHMARK` lines), and for `/grammar`
+`GRAMMAR_READY …` / `GRAMMAR_ERROR …` at once and `GRAMMAR_DONE ok|incomplete …` after the reply. Each message is
+its own conversation (`<start_of_turn>developer` if `/system` was given, then `user`, then `model`): a router call
+needs no history. Decoding is greedy; a `/grammar` reply reads the logits row and masks it before the argmax
+([`src/common/nnopt_grammar.h`](../../common/nnopt_grammar.h)).
+
+The raw-text tokenizer now puts Gemma's space marker (U+2581) where the HF normalizer does; before, a
+double-encoded marker dropped every space ("Theteacher…"). All 8 prompts in `reference/reference_tokens.json`
+now encode to exactly the HF ids.
+
 ## Performance
 
 Razr 2020 / Adreno 620 / Snapdragon 765G, fp16, greedy (`--temperature 0`), 32-token generation, 3-run warm median (deterministic `--token-ids` path), measured 2026-06-25.

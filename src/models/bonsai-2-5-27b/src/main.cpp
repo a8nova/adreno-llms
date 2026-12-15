@@ -35,6 +35,7 @@
 #include "opencl_context.h"
 #include "vision_model.h"
 #include "load_image.h"
+#include "nnopt_grammar.h"   // src/common: constrained decoding shared with the other text engines
 
 static const int kMaxCtx = 16384;  // longest context (KV 64 KB/token -> 1 GB at 16384)
 static std::string g_cl_opts;   // build options of kernels.cl (BONSAI_ATTN_BENCH builds variants with them)
@@ -509,6 +510,103 @@ struct Bufs {
 };
 static Bufs B;
 
+// ------------------------------------------------------------------ speed cap and GPU yield (warm session)
+// Both are off by default and cost one relaxed atomic load per token / one branch per layer while off.
+//
+// Speed cap: "/rate N" on stdin (live, applied by the reader thread even mid-reply) or BONSAI_RATE / NNOPT_RATE
+// (start value) holds the reply to at most N tokens a second; 0 = uncapped. Token k of a reply is handed out no
+// earlier than t0 + k/N, where t0 is pulled forward whenever the schedule would trail the clock by more than
+// BONSAI_RATE_WINDOW_MS (default 500). So over any w seconds at most N*(w + 0.5) + 1 tokens come out: the two
+// tokens an MTP verify pass yields at once are spaced 1/N apart, and a slow step is made up for by at most half
+// a second of catch-up. The wait is before a token is emitted, with the GPU idle; Stop (0x18) and "/rate" end it
+// at once. The first token of a reply is never delayed.
+//
+// GPU yield: BONSAI_GPU_YIELD=1 (or "/yield on") drains the queue every NNOPT_GPU_YIELD_LAYERS layers (default 4)
+// and leaves the GPU idle for NNOPT_GPU_YIELD_MS (default 4) so the compositor gets the GPU between them: the
+// screen keeps drawing smoothly while the model runs (Settings scroll on a Galaxy S26+: 39% janky frames
+// uncapped, 1.5% with yield at ~4 tok/s), at about a third less decode speed. NNOPT_GPU_YIELD is deliberately
+// NOT read here: Edgi sets NNOPT_GPU_YIELD=1 for every engine it spawns (a light yield in the small models), so
+// honouring it would slow every Bonsai chat; a caller that wants this yield asks for it by name or with /yield.
+//
+// NNOPT_RATE_LOG=1: "[rate] ..." every 10 s while capped; 2: also "[tok] <epoch ms>" per token (measurements).
+namespace pace {
+static std::atomic<double> rate{0};
+static double window_ms = 500;
+static double due = -1;                  // when the last token was due (now_ms clock); < 0: none yet this reply
+static std::mutex mu;
+static std::condition_variable cv;
+static std::atomic<unsigned> wake{0};    // bumped by Stop and /rate: a waiting token re-checks at once
+static int log_level = 0;
+static double win_t = 0;
+static long win_n = 0, total = 0;
+static std::atomic<int> yield_every{0};
+static int yield_layers = 4, yield_ms = 4;
+
+static double epoch_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+static void init() {
+    const char * r = getenv("BONSAI_RATE");
+    if (!r) r = getenv("NNOPT_RATE");
+    if (r) rate = std::max(0.0, atof(r));
+    if (const char * e = getenv("BONSAI_RATE_WINDOW_MS")) window_ms = std::max(0.0, atof(e));
+    if (const char * e = getenv("NNOPT_RATE_LOG")) log_level = atoi(e);
+    if (const char * e = getenv("NNOPT_GPU_YIELD_LAYERS")) yield_layers = std::max(1, atoi(e));
+    if (const char * e = getenv("NNOPT_GPU_YIELD_MS")) yield_ms = std::max(0, atoi(e));
+    if (const char * e = getenv("BONSAI_GPU_YIELD")) if (e[0] && e[0] != '0') yield_every = yield_layers;
+    if (rate > 0 || yield_every) {
+        fprintf(stderr, "[rate] cap %.2f tok/s, GPU yield %s\n", rate.load(), yield_every ? "on" : "off");
+        fflush(stderr);
+    }
+}
+static void kick() { wake.fetch_add(1); std::lock_guard<std::mutex> l(mu); cv.notify_all(); }
+static void set_rate(double r) {
+    rate = std::max(0.0, r);
+    fprintf(stderr, "[rate] cap now %.2f tok/s\n", rate.load()); fflush(stderr);
+    kick();
+}
+static void set_yield(bool on) {
+    yield_every = on ? yield_layers : 0;
+    fprintf(stderr, "[rate] GPU yield %s\n", on ? "on" : "off"); fflush(stderr);
+}
+static void begin_reply() { due = -1; }
+// Called once per token, after it is decided and before it is emitted. Returns early if stop becomes true.
+static void token(const std::atomic<bool> & stop) {
+    if (rate.load(std::memory_order_relaxed) > 0) {
+        for (;;) {
+            const double now = now_ms(), r = rate.load();
+            if (r <= 0 || due < 0) { due = now; break; }
+            double d = due + 1000.0 / r;
+            if (d < now - window_ms) d = now - window_ms;
+            if (d <= now) { due = d; break; }
+            if (stop) { due = now; break; }
+            const unsigned w = wake.load();
+            std::unique_lock<std::mutex> l(mu);
+            cv.wait_for(l, std::chrono::microseconds((long long)((d - now) * 1000.0) + 1), [&] { return wake.load() != w; });
+        }
+    } else if (!log_level) return;
+    else due = -1;
+    if (!log_level) return;
+    const double t = now_ms();
+    ++total; ++win_n;
+    if (log_level >= 2) fprintf(stderr, "[tok] %.1f\n", epoch_ms());
+    if (win_t == 0) win_t = t;
+    if (t - win_t >= 10000) {
+        fprintf(stderr, "[rate] epoch %.1f tokens %ld window_tps %.2f cap %.2f\n", epoch_ms() / 1000.0, total,
+                win_n * 1000.0 / (t - win_t), rate.load());
+        win_t = t; win_n = 0;
+    }
+    fflush(stderr);
+}
+// after layer il of a forward pass (forward() calls this when yield is on)
+static void gpu_yield(int il) {
+    const int every = yield_every.load(std::memory_order_relaxed);
+    if (!every || (il + 1) % every) return;
+    clFinish(cl.q);
+    if (yield_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(yield_ms));
+}
+}  // namespace pace
+
 // ---- MTP speculative decoding (on top of the 56-byte layout)
 static bool g_mtp = false;          // draft head loaded and enabled (BONSAI_MTP, /mtp on|off)
 static bool g_mtp_loaded = false;   // mtp.tqb loaded (its buffers allocated)
@@ -814,6 +912,7 @@ static void forward(const int * toks, int T, int pos0, bool fp16acc, const float
         rmsnorm(B.x, 0, E5, B.h, 0, E5, T, E5, &M.get(L(il, "attn_norm.weight")), M.eps, 0, 0.f, nullptr);
         had_quant(B.h, E5, 0, T);
         if (il == 0) clFlush(cl.q);   // start the GPU while the host enqueues the rest
+        else if (pace::yield_every.load(std::memory_order_relaxed)) pace::gpu_yield(il - 1);
         if (M.recurrent(il)) {
             if (g_pair) gemv(L(il, "attn_qkv.weight"), B.qkv, 0, T, L(il, "attn_gate.weight"), B.z);
             else { gemv(L(il, "attn_qkv.weight"), B.qkv, 0, T); gemv(L(il, "attn_gate.weight"), B.z, 0, T); }
@@ -1136,6 +1235,14 @@ static std::string fmt_g(double v, const char * f = "%.3f") { char b[64]; snprin
 //          "/think off|low|medium|xhigh"       reasoning mode (default: off, or xhigh with BONSAI_THINK=1);
 //                                              takes effect at the next new conversation (it changes the
 //                                              system preamble) and for the next reply's opening
+//          "/rate <tok/s>"                     speed cap, live (applied mid-reply); 0 = uncapped (see namespace pace)
+//          "/yield on|off"                     GPU yield between layers, live (BONSAI_GPU_YIELD=1 at start)
+//          "/grammar choices <JSON array>"     the NEXT reply is exactly one of the strings
+//          "/grammar json <JSON Schema>"       the NEXT reply is compact JSON of that shape (src/common/nnopt_grammar.h)
+//          "/grammar off"                      drop an armed grammar. stderr: "GRAMMAR_READY <what>" or
+//                                              "GRAMMAR_ERROR <why>" at once; after the reply "GRAMMAR_DONE ok ..."
+//                                              or "GRAMMAR_DONE incomplete ...". A grammar reply has no reasoning
+//                                              block and no MTP, whatever /think and /mtp say.
 //          "/mtp on|off"                       MTP speculative decoding (on by default when weights/mtp.tqb is
 //                                              loaded; BONSAI_MTP=0 does not load it). Same tokens either way.
 //          "/reset"                            the next prompt has no image (unless an /image follows)
@@ -1199,7 +1306,7 @@ static void reader() {
         ssize_t r = read(0, buf, sizeof buf);
         if (r <= 0) break;
         for (ssize_t i = 0; i < r; ++i) {
-            if (buf[i] == 0x18) { stop_flag = true; continue; }
+            if (buf[i] == 0x18) { stop_flag = true; pace::kick(); continue; }
             acc.push_back(buf[i]);
         }
         for (;;) {
@@ -1216,6 +1323,9 @@ static void reader() {
             std::string line = acc.substr(0, nl);
             acc.erase(0, nl + 1);
             if (!line.empty() && line.back() == '\r') line.pop_back();
+            // live controls: applied here, so they take effect mid-reply (the main thread is busy decoding)
+            if (line.rfind("/rate ", 0) == 0) { pace::set_rate(atof(line.c_str() + 6)); continue; }
+            if (line.rfind("/yield ", 0) == 0) { pace::set_yield(line.find("on") != std::string::npos); continue; }
             long n = -1;
             if (line.rfind("/system ", 0) == 0) { n = atol(line.c_str() + 8); pending = {SYSTEM, line, ""}; }
             else if (line.rfind("/hist ", 0) == 0) { char role = 'U'; sscanf(line.c_str() + 6, " %c %ld", &role, &n); pending = {HIST, std::string(1, role), ""}; }
@@ -1257,6 +1367,9 @@ struct Session {
     std::string img_error;
 };
 static Session S;
+// constrained decoding (/grammar): the armed grammar and the vocabulary as output bytes (built at the first /grammar)
+static nnopt_grammar::Constraint G;
+static nnopt_grammar::Vocab GV;
 static std::string g_model_dir, g_kernel_dir, g_vision_path;
 
 static const char * reasoning(int t) {
@@ -1463,7 +1576,10 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
     if (S.reset_pending && !S.img_path.empty()) rewind_to_head();
     S.reset_pending = false;
     begin_turn(tok);
-    const bool thinking = S.think != OFF;
+    // a /grammar reply: no reasoning block, no MTP (the grammar masks the main model's logits on the host; drafts
+    // would be checked against it only after the verify pass, so plain decoding is used for these short replies)
+    const bool constrained = G.begin_reply(S.n_gen);   // the reply cap is its token budget
+    const bool thinking = S.think != OFF && !constrained;
     const std::string user = trim(collapse(prompt));
     std::vector<int> full = tok.encode(user);
     const std::vector<int> tail = tok.encode(std::string("<|im_end|>\n<|im_start|>assistant\n") + (thinking ? "<think>\n" : "<think>\n\n</think>\n\n"));
@@ -1487,7 +1603,7 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
     }
     const int n_read = (int)rest.size();
     // MTP: the draft layer reads the last W prompt rows (their normed hidden states are kept while they are read)
-    const bool mtp = g_mtp && S.pos + n_read + g_drafts + 2 < B.ctx;
+    const bool mtp = g_mtp && !constrained && S.pos + n_read + g_drafts + 2 < B.ctx;
     if (mtp) { const int W = std::min(MTP_WIN, n_read); g_cap_from = S.pos + n_read - W; g_mtp_base = g_cap_from + 1; }
     int last = run_text(rest);
     g_cap_from = -1;
@@ -1495,6 +1611,7 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
     std::vector<float> lg;
     const double t_first = now_ms();
     stop_flag = false;
+    pace::begin_reply();
     if (thinking) emit("<think>\n");
     const std::vector<int> close_ids = tok.encode("</think>\n\n");
     const int reserve = (thinking && S.reserve > 0 && S.reserve < S.n_gen) ? S.reserve : 0;
@@ -1533,6 +1650,7 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
         bool force_close = false, hit_len = false; int last_tok = -1;
         auto on_tok = [&](int t) -> bool {
             if (tok.is_eog(t)) { stop_why = "stop"; return false; }
+            pace::token(stop_flag);
             if (stop_flag) { stop_why = "user stop"; return false; }
             if (!closed && reserve > 0 && produced >= S.n_gen - reserve) { force_close = true; return false; }
             const std::string piece = tok.piece(t);
@@ -1579,8 +1697,15 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
         }
     } else {
         for (int i = 0; i < S.n_gen; ++i) {   // the context end is handled below (continue_in_new_context)
-            int t = argmax_gpu();   // 4 bytes back instead of the 1 MB of logits
+            int t;
+            if (constrained) {   // mask the logits on the host: tokens that break the grammar -> -inf, then argmax
+                read_logits(lg);
+                G.mask(lg.data(), (int)lg.size(), GV);
+                t = argmax(lg);
+                G.accept(t, GV);
+            } else t = argmax_gpu();   // 4 bytes back instead of the 1 MB of logits
             if (tok.is_eog(t)) { stop_why = "stop"; break; }
+            pace::token(stop_flag);
             if (stop_flag) { stop_why = "user stop"; break; }
             if (!closed && reserve > 0 && produced >= S.n_gen - reserve) {
                 // reasoning has used everything but the answer's share: close the block through the model
@@ -1600,6 +1725,7 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
                 break;
             }
             run_text(std::vector<int>{t});
+            if (constrained && G.finished()) { stop_why = "stop"; break; }   // only EOG can follow: skip that step
             logits(0);
         }
     }
@@ -1616,6 +1742,7 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
     fprintf(stderr, "\n[serve] turn: %d tokens read at Send (%d reused from the draft), %d read early in %.0f ms, "
                     "first token %.0f ms after Send, %d tokens, %s\n",
             n_read, reused, eager_tokens, eager_ms, t_first - t_send, produced, stop_why.c_str());
+    if (constrained) { fprintf(stderr, "%s\n", G.end_reply().c_str()); fflush(stderr); }
     if (mtp) fprintf(stderr, "[mtp] %d drafts per step: %d verify steps, %d drafts accepted (%.2f tokens per step), %d plain steps\n",
                      g_drafts, st.steps, st.accepted, st.steps ? (double)(st.accepted + st.steps) / st.steps : 0.0, st.plain);
     fprintf(stderr, "BENCHMARK time_to_first_token_sec: %.3f\n", (t_first - t_send) / 1000.0);
@@ -1655,6 +1782,17 @@ static int main_loop(Tokenizer & tok, int n_gen) {
             int mt = 0, rsv = -1;
             if (sscanf(l.c_str() + 8, "%d %d", &mt, &rsv) >= 1 && mt > 0) S.n_gen = mt;
             if (rsv >= 0) S.reserve = rsv;
+        } else if (l.rfind("/grammar ", 0) == 0 || l == "/grammar") {
+            if (!GV.ready) {
+                const double t0 = now_ms();
+                GV.build((int)tok.text.size(), [&](int i) { return tok.piece(i); },
+                         [&](int i) { return tok.type[i] != 1 && tok.type[i] != 6; }, tok.eog);
+                fprintf(stderr, "[grammar] vocabulary indexed in %.0f ms\n", now_ms() - t0);
+            }
+            std::string msg;
+            if (G.command(l.size() > 9 ? l.substr(9) : "", &msg)) fprintf(stderr, "GRAMMAR_READY %s\n", msg.c_str());
+            else fprintf(stderr, "GRAMMAR_ERROR %s\n", msg.c_str());
+            fflush(stderr);
         } else if (l.rfind("/mtp ", 0) == 0) {
             const bool on = l.find("on") != std::string::npos;
             g_mtp = on && g_mtp_loaded;
@@ -1735,6 +1873,7 @@ int main(int argc, char ** argv) {
         if (!exists(kernel_dir + "/kernels.cl") && exists("kernels/kernels.cl")) kernel_dir = "kernels";
     }
     g_profile = getenv("NNOPT_PROFILE") != nullptr;
+    pace::init();
     if (getenv("NNOPT_PAIR")) g_pair = atoi(getenv("NNOPT_PAIR"));
     if (getenv("NNOPT_SK_GROUPS")) g_sk_groups = atoi(getenv("NNOPT_SK_GROUPS"));
     g_debug = getenv("NNOPT_DEBUG") ? atoi(getenv("NNOPT_DEBUG")) : 0;
