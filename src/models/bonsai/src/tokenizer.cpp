@@ -21,7 +21,10 @@ void Tokenizer::load(const std::string& tokenizer_json_path) {
     }
     const auto& types = root->at("tokenizer.ggml.token_type").arr;
     for (size_t i = 0; i < types.size(); ++i)
-        if (types[i]->i() == 3)  // CONTROL
+        // CONTROL (<|im_end|>...) and USER_DEFINED (<think>, </think>, <tool_call>...). Leaving the
+        // second kind out spelled "</think>" as the plain text "</" "think" ">", which the models
+        // never saw in training: they answered with stray "</thinks>" and repeated themselves.
+        if (types[i]->i() == 3 || types[i]->i() == 4)
             specials_.push_back({vocab_[i], (int)i});
     const auto& merges = root->at("tokenizer.ggml.merges").arr;
     for (size_t r = 0; r < merges.size(); ++r) {
