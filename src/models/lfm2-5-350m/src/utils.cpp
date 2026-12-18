@@ -164,7 +164,6 @@ static cl_kernel  s_gemv_m1_k1024      = nullptr;
 static cl_kernel  s_gemv_m1_k1024_no4  = nullptr;
 static cl_kernel  s_gemv_m1_k4608_no4  = nullptr;
 // Image-backed variants (Adreno texture L1 cache, 1.71× faster than buffer L2 on Razr 2020).
-static cl_kernel  s_gemv_m1_k1024_no8_img = nullptr;
 static cl_kernel  s_gemv_m1_k1024_no4_img = nullptr;
 static cl_kernel  s_gemv_m1_k1024_no2_img = nullptr;
 static cl_kernel  s_gemv_m1_k1024_no8_silufused_img = nullptr;
@@ -176,7 +175,6 @@ static cl_kernel  s_gemv_m1_k4608_no4_img = nullptr;
 // (treated as "int8 path unavailable" → caller falls through to fp16).
 static cl_program s_gemv_m1_int8_prog            = nullptr;
 static cl_kernel  s_gemv_m1_k1024_no4_img_int8   = nullptr;
-static cl_kernel  s_gemv_m1_k1024_no8_img_int8   = nullptr;
 static cl_kernel  s_gemv_m1_k4608_no4_img_int8   = nullptr;
 static cl_kernel  s_gemv_m1_k4608_no8_img_int8   = nullptr;
 static cl_kernel  s_gemv_m1_k2560_no4_img_int8   = nullptr;  // LFM2.5-230M w2 (K=2560)
@@ -679,8 +677,6 @@ static bool ensure_gemv_m1_program(cl_command_queue queue) {
     s_gemv_m1_k4608_no4 = clCreateKernel(s_gemv_m1_prog, "gemv_m1_k4608_no4", &err);
     if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("gemv_m1: k4608_no4 create failed (%d)", err); }
     // Image variants — optional (silently null on devices without image2d-from-buffer).
-    s_gemv_m1_k1024_no8_img = clCreateKernel(s_gemv_m1_prog, "gemv_m1_k1024_no8_img", &err);
-    if (err != CL_SUCCESS) { s_gemv_m1_k1024_no8_img = nullptr; }
     s_gemv_m1_k1024_no4_img = clCreateKernel(s_gemv_m1_prog, "gemv_m1_k1024_no4_img", &err);
     if (err != CL_SUCCESS) { s_gemv_m1_k1024_no4_img = nullptr; }
     s_gemv_m1_k1024_no2_img = clCreateKernel(s_gemv_m1_prog, "gemv_m1_k1024_no2_img", &err);
@@ -730,8 +726,6 @@ static bool ensure_gemv_m1_int8_program(cl_command_queue queue) {
     }
     s_gemv_m1_k1024_no4_img_int8 = clCreateKernel(s_gemv_m1_int8_prog, "gemv_m1_k1024_no4_img_int8", &err);
     if (err != CL_SUCCESS) { s_gemv_m1_k1024_no4_img_int8 = nullptr; }
-    s_gemv_m1_k1024_no8_img_int8 = clCreateKernel(s_gemv_m1_int8_prog, "gemv_m1_k1024_no8_img_int8", &err);
-    if (err != CL_SUCCESS) { s_gemv_m1_k1024_no8_img_int8 = nullptr; }
     s_gemv_m1_k4608_no4_img_int8 = clCreateKernel(s_gemv_m1_int8_prog, "gemv_m1_k4608_no4_img_int8", &err);
     if (err != CL_SUCCESS) { s_gemv_m1_k4608_no4_img_int8 = nullptr; }
     s_gemv_m1_k4608_no8_img_int8 = clCreateKernel(s_gemv_m1_int8_prog, "gemv_m1_k4608_no8_img_int8", &err);
@@ -871,11 +865,13 @@ static bool prepare_int8_entry(cl_command_queue queue, cl_mem W) {
     return true;
 }
 
+static const int kRow0 = 0;   // row0 argument of the image kernels when W is a single image
+
 // Int8 image-path GEMV dispatch. Returns false on miss/failure (caller falls
 // through to fp16). Eligibility:
 //   - W is registered as int8 (via nnopt_register_int8_weight)
 //   - K is 1024 or 4608, matches a built kernel
-//   - N is divisible by 4 (or 8 for the no8 fast path on N≥2048)
+//   - N is divisible by 4
 static bool run_gemv_m1_image_int8(cl_command_queue queue, int N, int K, cl_mem W, cl_mem x, cl_mem out) {
     auto it = s_int8_aux.find(W);
     if (it == s_int8_aux.end()) return false;
@@ -886,7 +882,7 @@ static bool run_gemv_m1_image_int8(cl_command_queue queue, int N, int K, cl_mem 
     // path it runs once; for tiled it runs once per tile with the tile's
     // own row count as N.
     auto pick_kernel = [&](int Nlocal) -> std::pair<cl_kernel,int> {
-        if (K == 1024 && Nlocal >= 2048 && (Nlocal % 8) == 0 && s_gemv_m1_k1024_no8_img_int8) return {s_gemv_m1_k1024_no8_img_int8, 8};
+        // 4 rows per work-group for every N, see run_gemv_m1_image for why the 8-row kernel is gone.
         if (K == 1024 &&                   (Nlocal % 4) == 0 && s_gemv_m1_k1024_no4_img_int8) return {s_gemv_m1_k1024_no4_img_int8, 4};
         // K=4608 only happens at w2 (down-proj). _no8 variant exists in the
         // kernel file (gemv_m1_k4608_no8_img_int8) but measured −6.5% decode
@@ -908,17 +904,15 @@ static bool run_gemv_m1_image_int8(cl_command_queue queue, int N, int K, cl_mem 
         for (const auto& t : a.tiles) {
             auto [kt, stride_t] = pick_kernel(t.row_count);
             if (!kt) return false;
-            cl_buffer_region out_region{ (size_t)t.row_offset * sizeof(nnopt_storage_t),
-                                         (size_t)t.row_count  * sizeof(nnopt_storage_t) };
             cl_int err = CL_SUCCESS;
-            cl_mem out_sub = clCreateSubBuffer(out, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &out_region, &err);
-            if (err != CL_SUCCESS || !out_sub) { NNOPT_ERROR_FMT("int8 tile out_sub: %d row=%d", err, t.row_offset); return false; }
+            // Write straight into `out` (see the note on sub-buffers in run_gemv_m1_image).
             int tile_n = t.row_count;
             clSetKernelArg(kt, 0, sizeof(cl_mem), &x);
             clSetKernelArg(kt, 1, sizeof(cl_mem), &t.image);
             clSetKernelArg(kt, 2, sizeof(cl_mem), &t.scale_sub);
-            clSetKernelArg(kt, 3, sizeof(cl_mem), &out_sub);
+            clSetKernelArg(kt, 3, sizeof(cl_mem), &out);
             clSetKernelArg(kt, 4, sizeof(int),    &tile_n);
+            clSetKernelArg(kt, 5, sizeof(int),    &t.row_offset);
             // Skip this kernel if the device cannot run it at WG=64 (see nnopt_kernel_supports_wg).
             if (nnopt_kernel_is_dead(kt)) return false;
         if (!nnopt_kernel_supports_wg(queue, kt, 64, lbl_kernel_name(kt))) return false;
@@ -928,7 +922,6 @@ static bool run_gemv_m1_image_int8(cl_command_queue queue, int N, int K, cl_mem 
             char lbl[64]; snprintf(lbl, sizeof(lbl), "gemv_m1_K%d_N%d_no%d_img_int8_tile", K, tile_n, stride_t);
             cl_event* evt = KernelProfiler::event_for(lbl);
             err = clEnqueueNDRangeKernel(queue, kt, 1, nullptr, &gws, &lws, 0, nullptr, evt);
-            clReleaseMemObject(out_sub);
             if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("int8 tile enqueue: %d row=%d", err, t.row_offset); return false; }
             if (!nnopt_validate_kernel_dispatch(queue, kt, lbl_kernel_name(kt), /*mark_ok=*/false)) return false;
             retire_kernel = kt;
@@ -948,6 +941,7 @@ static bool run_gemv_m1_image_int8(cl_command_queue queue, int N, int K, cl_mem 
     clSetKernelArg(k, 2, sizeof(cl_mem), &a.scale);
     clSetKernelArg(k, 3, sizeof(cl_mem), &out);
     clSetKernelArg(k, 4, sizeof(int),    &N);
+    clSetKernelArg(k, 5, sizeof(int),    &kRow0);
     // Skip this kernel if the device cannot run it at WG=64 (see nnopt_kernel_supports_wg).
     if (nnopt_kernel_is_dead(k)) return false;
     if (!nnopt_kernel_supports_wg(queue, k, 64, lbl_kernel_name(k))) return false;
@@ -1654,17 +1648,15 @@ static bool run_gemv_m1_image_q4_legacy(cl_command_queue queue, int N, int K, cl
         for (const auto& t : a.tiles) {
             auto [kt, stride_t] = pick_kernel(t.row_count);
             if (!kt) return false;
-            cl_buffer_region out_region{ (size_t)t.row_offset * sizeof(nnopt_storage_t),
-                                         (size_t)t.row_count  * sizeof(nnopt_storage_t) };
             cl_int err = CL_SUCCESS;
-            cl_mem out_sub = clCreateSubBuffer(out, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &out_region, &err);
-            if (err != CL_SUCCESS || !out_sub) { NNOPT_ERROR_FMT("q4 tile out_sub: %d row=%d", err, t.row_offset); return false; }
+            // Write straight into `out` (see the note on sub-buffers in run_gemv_m1_image).
             int tile_n = t.row_count;
             clSetKernelArg(kt, 0, sizeof(cl_mem), &x);
             clSetKernelArg(kt, 1, sizeof(cl_mem), &t.image);
             clSetKernelArg(kt, 2, sizeof(cl_mem), &t.scale_sub);
-            clSetKernelArg(kt, 3, sizeof(cl_mem), &out_sub);
+            clSetKernelArg(kt, 3, sizeof(cl_mem), &out);
             clSetKernelArg(kt, 4, sizeof(int),    &tile_n);
+            clSetKernelArg(kt, 5, sizeof(int),    &t.row_offset);
             // Skip this kernel if the device cannot run it at WG=64 (see nnopt_kernel_supports_wg).
             if (nnopt_kernel_is_dead(kt)) return false;
         if (!nnopt_kernel_supports_wg(queue, kt, 64, lbl_kernel_name(kt))) return false;
@@ -1674,7 +1666,6 @@ static bool run_gemv_m1_image_q4_legacy(cl_command_queue queue, int N, int K, cl
             char lbl[64]; snprintf(lbl, sizeof(lbl), "gemv_m1_K%d_N%d_no%d_img_q4_tile", K, tile_n, stride_t);
             cl_event* evt = KernelProfiler::event_for(lbl);
             err = clEnqueueNDRangeKernel(queue, kt, 1, nullptr, &gws, &lws, 0, nullptr, evt);
-            clReleaseMemObject(out_sub);
             if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("q4 tile enqueue: %d row=%d", err, t.row_offset); return false; }
             if (!nnopt_validate_kernel_dispatch(queue, kt, lbl_kernel_name(kt), /*mark_ok=*/false)) return false;
             retire_kernel = kt;
@@ -1693,6 +1684,7 @@ static bool run_gemv_m1_image_q4_legacy(cl_command_queue queue, int N, int K, cl
     clSetKernelArg(k, 2, sizeof(cl_mem), &a.scale);
     clSetKernelArg(k, 3, sizeof(cl_mem), &out);
     clSetKernelArg(k, 4, sizeof(int),    &N);
+    clSetKernelArg(k, 5, sizeof(int),    &kRow0);
     // Skip this kernel if the device cannot run it at WG=64 (see nnopt_kernel_supports_wg).
     if (nnopt_kernel_is_dead(k)) return false;
     if (!nnopt_kernel_supports_wg(queue, k, 64, lbl_kernel_name(k))) return false;
@@ -2420,14 +2412,11 @@ static bool run_gemv_m1_image(cl_command_queue queue, int N, int K, cl_mem W, cl
     if (!ensure_gemv_m1_program(queue)) return false;
     cl_kernel k = nullptr;
     int stride = 4;  // outputs per WG
-    // no8 wins for large N (more arithmetic density per thread hides texture
-    // latency better) but loses for small N where the thread count drops
-    // below the device's latency-hiding threshold. Profile (Adreno 620):
-    //   N=4608/3072/65536-tile-16384: +10-19% with no8
-    //   N=1024: -2%, N=512: -11% (fall back to no4).
-    if (K == 1024 && N >= 2048 && (N % 8) == 0 && s_gemv_m1_k1024_no8_img) {
-        k = s_gemv_m1_k1024_no8_img; stride = 8;
-    } else if (K == 1024 && (N % 4) == 0 && s_gemv_m1_k1024_no4_img) {
+    // 4 rows per work-group for every N. The 8-row kernel used for N >= 2048 is gone: with the output offset below it
+    // became 6x slower on Adreno 650 (1.49 ms instead of 0.23 ms at N=2560). Whole-model decode, 230M, 8-row -> 4-row:
+    //   int8: Mali-G57 9.1 -> 16.2, Adreno 610 2.4 -> 8.3, Adreno 730 37.5 -> 42.7 tok/s
+    //   fp16: Mali-G57 19.0 -> 21.1, Adreno 610 2.3 -> 2.3, Adreno 730 32.7 -> 36.6 tok/s
+    if (K == 1024 && (N % 4) == 0 && s_gemv_m1_k1024_no4_img) {
         k = s_gemv_m1_k1024_no4_img; stride = 4;
     } else if (K == 1024 && (N % 2) == 0 && s_gemv_m1_k1024_no2_img) {
         k = s_gemv_m1_k1024_no2_img; stride = 2;
@@ -2449,6 +2438,7 @@ static bool run_gemv_m1_image(cl_command_queue queue, int N, int K, cl_mem W, cl
         clSetKernelArg(k, 1, sizeof(cl_mem), &ent->image);
         clSetKernelArg(k, 2, sizeof(cl_mem), &out);
         clSetKernelArg(k, 3, sizeof(int),    &N);
+        clSetKernelArg(k, 4, sizeof(int),    &kRow0);
         // Skip this kernel if the device cannot run it at WG=64 (see nnopt_kernel_supports_wg).
         if (nnopt_kernel_is_dead(k)) return false;
         if (nnopt_kernel_is_dead(k)) return false;
@@ -2465,19 +2455,17 @@ static bool run_gemv_m1_image(cl_command_queue queue, int N, int K, cl_mem W, cl
     }
 
     // Tiled path: dispatch once per tile, writing into out at the tile's row offset.
-    // Output row size for fp16 logits is 2 bytes — sub-buffer offsets must be 128 B aligned.
-    // tile.row_offset × 2 bytes — need (row_offset × 2) % 128 == 0 ⇒ row_offset % 64 == 0.
-    // CL_DEVICE_IMAGE2D_MAX_HEIGHT is 16384 on Adreno 620 (multiple of 64) — natural alignment.
+    // The kernels take the tile's first row (row0) and write into `out` itself. They used to write through a sub-buffer
+    // of `out`. The CPU reads the logits through the parent buffer, and on Adreno 620 and 650 that read then returned
+    // some of the PREVIOUS token's logits (8575 of 65536 in the first bad token on a Galaxy S20 FE), so the sampler picked
+    // old words again: "The capital capital capital". Do not write a buffer through a sub-buffer and read it through the parent.
     for (const auto& t : ent->tiles) {
-        cl_buffer_region region{ (size_t)t.row_offset * sizeof(nnopt_storage_t), (size_t)t.row_count * sizeof(nnopt_storage_t) };
-        cl_mem out_sub = clCreateSubBuffer(out, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-        if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("tile out_sub create: %d", err); return false; }
-
         clSetKernelArg(k, 0, sizeof(cl_mem), &x);
         clSetKernelArg(k, 1, sizeof(cl_mem), &t.image);
-        clSetKernelArg(k, 2, sizeof(cl_mem), &out_sub);
+        clSetKernelArg(k, 2, sizeof(cl_mem), &out);
         int tile_n = t.row_count;
         clSetKernelArg(k, 3, sizeof(int), &tile_n);
+        clSetKernelArg(k, 4, sizeof(int), &t.row_offset);
         // Skip this kernel if the device cannot run it at WG=64 (see nnopt_kernel_supports_wg).
         if (nnopt_kernel_is_dead(k)) return false;
         if (nnopt_kernel_is_dead(k)) return false;
@@ -2487,7 +2475,6 @@ static bool run_gemv_m1_image(cl_command_queue queue, int N, int K, cl_mem W, cl
         size_t lws = WG;
         cl_event* evt = KernelProfiler::event_for(lbl);
         err = clEnqueueNDRangeKernel(queue, k, 1, nullptr, &gws, &lws, 0, nullptr, evt);
-        clReleaseMemObject(out_sub);
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("tile dispatch: %d", err); return false; }
         if (!nnopt_validate_kernel_dispatch(queue, k, lbl_kernel_name(k), /*mark_ok=*/false)) return false;
     }

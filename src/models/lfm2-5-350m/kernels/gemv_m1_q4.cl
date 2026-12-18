@@ -49,7 +49,9 @@ void gemv_m1_k1024_q4_no4_img(
     __read_only image2d_t W_img,
     __global const half* scales,   // [N, K/32] = [N, 32] flattened
     __global half* out,
-    const int N) {
+    const int N,
+    const int row0) {   // first row of this tile in out (0 when W is one image)
+  out += row0;
   const int n_base = (int)get_group_id(0) * 4;
   const int tid    = (int)get_local_id(0);
   if (n_base >= N) return;
@@ -132,7 +134,9 @@ void gemv_m1_k4608_q4_no4_img(
     __read_only image2d_t W_img,
     __global const half* scales,   // [N, 144] flattened
     __global half* out,
-    const int N) {
+    const int N,
+    const int row0) {   // first row of this tile in out (0 when W is one image)
+  out += row0;
   const int n_base = (int)get_group_id(0) * 4;
   const int tid    = (int)get_local_id(0);
   if (n_base >= N) return;
@@ -211,7 +215,9 @@ void gemv_m1_k2560_q4_no4_img(
     __read_only image2d_t W_img,
     __global const half* scales,   // [N, 80] flattened
     __global half* out,
-    const int N) {
+    const int N,
+    const int row0) {   // first row of this tile in out (0 when W is one image)
+  out += row0;
   const int n_base = (int)get_group_id(0) * 4;
   const int tid    = (int)get_local_id(0);
   if (n_base >= N) return;
@@ -294,7 +300,9 @@ void gemv_m1_k1024_q4_no8_img(
     __read_only image2d_t W_img,
     __global const half* scales,
     __global half* out,
-    const int N) {
+    const int N,
+    const int row0) {   // first row of this tile in out (0 when W is one image)
+  out += row0;
   const int n_base = (int)get_group_id(0) * 8;
   const int tid    = (int)get_local_id(0);
   if (n_base >= N) return;
