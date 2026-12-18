@@ -233,10 +233,32 @@ static double g_fw_logits_read_ms = 0.0;
 static double g_fw_logits_cvt_ms  = 0.0;
 static int    g_fw_calls       = 0;
 
+static bool is_adreno(cl_command_queue queue) {
+    cl_device_id dev = nullptr;
+    char vendor[128] = {0};
+    clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr);
+    if (dev) clGetDeviceInfo(dev, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr);
+    return std::strstr(vendor, "QUALCOMM") || std::strstr(vendor, "Qualcomm");
+}
+
 // Submit queued work every few layers so the GPU starts while the host is still
-// queueing the rest.
-static inline void flush_every(cl_command_queue queue, int layer) {
-    if ((layer + 1) % 7 == 0) clFlush(queue);
+// queueing the rest; without it Mali waits for the readback at the end.
+// A prompt also waits for the group before the last one: CLBlast's matrix multiply copies each weight
+// into a temporary that lives until the command has run, so queueing all layers at once held a second
+// copy of the model. One group is always queued ahead, so the GPU does not idle.
+static inline void flush_every(cl_command_queue queue, int layer, int seq_len) {
+    static const bool bounded = !is_adreno(queue);   // there the wait only adds 0.1 s per message
+    if (seq_len <= 1 || !bounded) {
+        if ((layer + 1) % 7 == 0) clFlush(queue);
+        return;
+    }
+    static cl_event previous = nullptr;
+    if ((layer + 1) % 3 != 0) return;
+    cl_event mark = nullptr;
+    if (clEnqueueMarkerWithWaitList(queue, 0, nullptr, &mark) != CL_SUCCESS) mark = nullptr;
+    clFlush(queue);
+    if (previous) { clWaitForEvents(1, &previous); clReleaseEvent(previous); }
+    previous = mark;
 }
 
 // Copy of the last row of a [seq_len, hidden] buffer. Caller releases it.
@@ -338,7 +360,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         clReleaseMemObject(residual1);
         if (!new_hidden) { NNOPT_ERROR_FMT("forward(): shared_mlp failed at layer %d", i); return {}; }
         hidden = new_hidden;
-        flush_every(queue, i);
+        flush_every(queue, i, seq_len);
     }
 
     // End of per-layer loop — record layers wall (includes GPU enqueue +
@@ -568,7 +590,7 @@ int32_t Model::forward_argmax_greedy(const std::vector<int32_t>& input_ids, int 
         clReleaseMemObject(residual1);
         if (!new_hidden) { NNOPT_ERROR_FMT("forward_argmax_greedy(): shared_mlp failed at layer %d", i); return -1; }
         hidden = new_hidden;
-        flush_every(queue, i);
+        flush_every(queue, i, seq_len);
     }
 
     auto t_layers_end = clk::now();
@@ -723,7 +745,7 @@ bool Model::forward_argmax_greedy_chained(int start_pos,
         clReleaseMemObject(residual1);
         if (!new_hidden) { NNOPT_ERROR_FMT("chained: shared_mlp failed at layer %d", i); return false; }
         hidden = new_hidden;
-        flush_every(queue, i);
+        flush_every(queue, i, seq_len);
     }
     auto t_layers_end = clk::now();
     g_fw_layers_ms += std::chrono::duration<double, std::milli>(t_layers_end - t_fw_start).count();
