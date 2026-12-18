@@ -50,6 +50,10 @@ public:
     // wiring in main.cpp to find pairs of `name` (int8) + `name.scale` (fp16).
     std::vector<std::string> all_keys() const;
 
+    // Text that changes whenever the loaded model file does (size, inode, modification time, metadata
+    // hash, hash of 64 content samples). Empty if it cannot be established. Used by selfcheck.h.
+    std::string identity() const;
+
     // Destructor — munmaps the weight file and releases any GPU buffers
     // created by get_buffer().
     ~Weights();
@@ -69,6 +73,7 @@ private:
     size_t mapped_size_ = 0;
     int mapped_fd_ = -1;
     bool mapped_is_file_ = false;   // a real file mapping (not the malloc fallback): pages can be dropped
+    uint64_t meta_hash_ = 0;
 
     void read_ahead(size_t offset, size_t size) const;
     void drop_pages(size_t offset, size_t size) const;

@@ -3,6 +3,7 @@
 
 #include "debug_utils.h"
 #include "kernel_profiler.h"
+#include "selfcheck.h"
 #include "utils.h"
 
 #include <algorithm>
@@ -94,26 +95,26 @@ bool build(cl_command_queue queue) {
   char opts[256];
   std::snprintf(opts, sizeof(opts), "-DTM=%d -DTN=%d -DORDER=%d -DKT=%d -DLV=%d -DBM=%d -DBN=%d -DRM=%d -DRN=%d%s",
                 g_tm, g_tn, g_order, g_kt, g_lv, g_bm, g_bn, g_rm, g_rn, want_lds ? " -DWANT_LDS=1" : "");
-  g_prog = OpenCLContext::build_cached_program_from_queue(queue, src, opts);
+  g_prog = OpenCLContext::build_cached_program_from_queue(queue, src, opts, /*from_binary=*/true);
   if (!g_prog) { std::fprintf(stderr, "NNOPT_QGEMM: build failed (%s)\n", opts); return false; }
-  cl_int err = CL_SUCCESS;
-  g_kq4 = clCreateKernel(g_prog, "gemm_q4_t", &err);
-  if (err != CL_SUCCESS) g_kq4 = nullptr;
-  g_kq4l = nullptr;
-  if (want_lds) {
-    g_kq4l = clCreateKernel(g_prog, "gemm_q4_lds", &err);
-    if (err != CL_SUCCESS) g_kq4l = nullptr;
-  }
-  g_ki8 = clCreateKernel(g_prog, "gemm_i8_t", &err);
-  if (err != CL_SUCCESS) g_ki8 = nullptr;
-  if (want_lds && g_kq4l) {
+  // Create only the kernels this model and device will run: Mali drivers do the real compilation in
+  // clCreateKernel, on every start (650 ms for the unused gemm_q4_t on a Galaxy A16 4G).
+  auto make = [&](const char* name) {
+    cl_int err = CL_SUCCESS;
+    cl_kernel k = clCreateKernel(g_prog, name, &err);
+    return err == CL_SUCCESS ? k : nullptr;
+  };
+  bool has_q4 = false, has_i8 = false;
+  for (const auto& kv : g_w) (kv.second.kind == QKind::Q4 ? has_q4 : has_i8) = true;
+  if (has_q4 && want_lds) {
+    g_kq4l = make("gemm_q4_lds");
     size_t kwg = 0;
-    if (clGetKernelWorkGroupInfo(g_kq4l, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kwg), &kwg, nullptr) != CL_SUCCESS || kwg < lds_nt)
+    if (!g_kq4l || clGetKernelWorkGroupInfo(g_kq4l, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kwg), &kwg, nullptr) != CL_SUCCESS || kwg < lds_nt)
       want_lds = false;
-  } else {
-    want_lds = false;
   }
-  g_use_lds = want_lds;
+  if (has_q4 && !want_lds) g_kq4 = make("gemm_q4_t");
+  if (has_i8) g_ki8 = make("gemm_i8_t");
+  g_use_lds = has_q4 && want_lds;
   if (!g_kq4 && !g_kq4l && !g_ki8) return false;
 
   // Register variant work-group size: what the device allows for this kernel.
@@ -275,10 +276,16 @@ bool nnopt_qgemm_ready(cl_command_queue queue) {
     if (!seen && !replaced) picks.push_back(&q);
   }
   for (const QW* q : picks) {
-    if ((q->kind == QKind::Q4 && !(g_use_lds ? g_kq4l : g_kq4)) || (q->kind == QKind::I8 && !g_ki8) || !validate_one(queue, *q)) {
+    const bool have = q->kind == QKind::Q4 ? (g_use_lds ? g_kq4l : g_kq4) != nullptr : g_ki8 != nullptr;
+    char check[160];
+    std::snprintf(check, sizeof(check), "qgemm %s N=%d K=%d lds=%d lws=%zu", q->kind == QKind::Q4 ? "q4" : "i8",
+                  q->N, q->K, (int)(g_use_lds && q->kind == QKind::Q4), g_lws);
+    if (have && nnopt_selfcheck_passed(queue, check, g_prog)) continue;
+    if (!have || !validate_one(queue, *q)) {
       std::fprintf(stderr, "NNOPT_QGEMM: validation failed -> per-token prefill\n");
       return false;
     }
+    nnopt_selfcheck_store_pass(queue, check, g_prog);
   }
   g_state = 1;
   return true;

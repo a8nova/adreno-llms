@@ -214,6 +214,7 @@ set(SOURCES
     src/tokenizer.cpp
     src/utils.cpp
     src/gemm_q4.cpp
+    src/selfcheck.cpp
     src/kernel_profiler.cpp
     ${LAYER_SOURCES}
 )

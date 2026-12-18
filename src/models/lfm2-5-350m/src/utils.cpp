@@ -5,6 +5,7 @@
 #include "kernel_profiler.h"
 #include "opencl_context.h"   // build_cached_program_from_queue for the sweep
 #include "gemm_q4.h"
+#include "selfcheck.h"
 
 #include <clblast.h>       // clblast::Gemm — used by pytorch_linear (dtype-templated dispatch).
 #include <cstdio>          // snprintf for per-shape profile labels
@@ -1848,13 +1849,20 @@ static std::string mali_opts(const MaliQ4Cfg& c, int KB) {
     return o;
 }
 
+// Program a Mali kernel came from (identity of the compiled binary for the stored self-check).
+static cl_program mali_program_of(cl_kernel k) {
+    cl_program p = nullptr;
+    if (k) clGetKernelInfo(k, CL_KERNEL_PROGRAM, sizeof(p), &p, nullptr);
+    return p;
+}
+
 static cl_kernel mali_kernel(cl_command_queue queue, const MaliQ4Cfg& c, int KB) {
     const std::string opts = mali_opts(c, KB);
     auto it = s_mali_kernels.find(opts);
     if (it != s_mali_kernels.end()) return it->second;
     cl_kernel k = nullptr;
     if (mali_load_src()) {
-        cl_program p = OpenCLContext::build_cached_program_from_queue(queue, s_mali_src, opts);
+        cl_program p = OpenCLContext::build_cached_program_from_queue(queue, s_mali_src, opts, /*from_binary=*/true);
         if (p) {
             cl_int err = CL_SUCCESS;
             k = clCreateKernel(p, "gemv_q4_mali", &err);
@@ -1956,6 +1964,16 @@ static bool run_gemv_q4_mali(cl_command_queue queue, int N, int K, cl_mem W, cl_
     const MaliQ4Cfg c = mali_cfg_for(N, K);
     if (st != s_mali_shape_ok.end()) return mali_dispatch(queue, c, N, K, Wq, sc, x, out, true);
 
+    // Already verified on this device with these exact inputs to the check (see selfcheck.h)?
+    char check[160];
+    snprintf(check, sizeof(check), "gemv_q4_mali N=%d K=%d lpr=%d rpl=%d wg=%d img=%d mt=%d hm=%d sg=%d",
+             N, K, c.lpr, c.rpl, c.wg, c.img, c.mt, c.hm, c.sg);
+    const cl_program prog = mali_program_of(mali_kernel(queue, c, K / 32));
+    if (prog && nnopt_selfcheck_passed(queue, check, prog)) {
+        s_mali_shape_ok[key] = 1;
+        return mali_dispatch(queue, c, N, K, Wq, sc, x, out, true);
+    }
+
     // First call for this shape: run both kernels on the same input and compare.
     auto disable = [&](const char* why, double err) {
         s_mali_shape_ok[key] = 0;
@@ -1981,6 +1999,7 @@ static bool run_gemv_q4_mali(cl_command_queue queue, int N, int K, cl_mem W, cl_
     const double e = mali_err(hr, hg);
     if (!(e < 2e-2)) return disable("mismatch vs legacy", e);
     s_mali_shape_ok[key] = 1;
+    nnopt_selfcheck_store_pass(queue, check, prog);
     fprintf(stderr, "NNOPT_MALIQ4: N=%d K=%d verified vs legacy (err/rms=%.2e) cfg lpr=%d rpl=%d wg=%d img=%d mt=%d hm=%d sg=%d\n",
             N, K, e, c.lpr, c.rpl, c.wg, c.img, c.mt, c.hm, c.sg);
     fflush(stderr);
@@ -2014,7 +2033,7 @@ static cl_kernel mali_swiglu_kernel(cl_command_queue queue, const MaliQ4Cfg& c, 
     if (it != s_mali_kernels.end()) return it->second;
     cl_kernel k = nullptr;
     if (mali_load_src()) {
-        cl_program p = OpenCLContext::build_cached_program_from_queue(queue, s_mali_src, opts);
+        cl_program p = OpenCLContext::build_cached_program_from_queue(queue, s_mali_src, opts, /*from_binary=*/true);
         if (p) { cl_int err = CL_SUCCESS; k = clCreateKernel(p, "gemv_q4_mali_swiglu", &err); if (err != CL_SUCCESS) k = nullptr; }
     }
     s_mali_kernels[opts] = k;
@@ -2064,6 +2083,16 @@ bool pytorch_linear_q4_swiglu(cl_command_queue queue, int N, int K, cl_mem x, cl
     const MaliQ4Cfg c = s_swiglu_have_cfg ? s_swiglu_cfg : mali_cfg_for(N, K);
     if (s_swiglu_state == 1) return mali_swiglu_dispatch(queue, c, N, K, a1, a3, x, out, true);
 
+    char check[160];
+    snprintf(check, sizeof(check), "gemv_q4_mali_swiglu N=%d K=%d lpr=%d rpl=%d wg=%d mt=%d hm=%d sg=%d",
+             N, K, c.lpr, c.rpl, c.wg, c.mt, c.hm, c.sg);
+    MaliQ4Cfg cbuf = c; cbuf.img = 0;   // as in mali_swiglu_dispatch: buffers only
+    const cl_program prog = mali_program_of(mali_swiglu_kernel(queue, cbuf, K / 32));
+    if (prog && nnopt_selfcheck_passed(queue, check, prog)) {
+        s_swiglu_state = 1;
+        return mali_swiglu_dispatch(queue, c, N, K, a1, a3, x, out, true);
+    }
+
     // First call: compare against the unfused path (two GEMVs + host silu*mul from the
     // same half-rounded intermediates the silu_mul kernel would see).
     auto disable = [&](const char* why, double err) {
@@ -2094,6 +2123,7 @@ bool pytorch_linear_q4_swiglu(cl_command_queue queue, int N, int K, cl_mem x, cl
     const double e = mali_err(ref, ho);
     if (!(e < 2e-2)) return disable("mismatch vs unfused", e);
     s_swiglu_state = 1;
+    nnopt_selfcheck_store_pass(queue, check, prog);
     fprintf(stderr, "NNOPT_MALIQ4: fused SwiGLU N=%d K=%d verified vs unfused (err/rms=%.2e) cfg lpr=%d rpl=%d wg=%d\n",
             N, K, e, c.lpr, c.rpl, c.wg);
     fflush(stderr);

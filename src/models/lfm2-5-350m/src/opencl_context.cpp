@@ -81,8 +81,9 @@ bool write_file(const std::string& path, const unsigned char* data, size_t len) 
 }
 
 // Program from a cached binary file, nullptr if missing or rejected by the driver.
+// *bin_hash gets the hash of the bytes it was created from.
 cl_program load_binary(cl_context ctx, cl_device_id dev, const std::string& path,
-                       const std::string& options) {
+                       const std::string& options, uint64_t* bin_hash) {
     std::vector<unsigned char> bin;
     if (!read_file(path, &bin) || bin.empty()) return nullptr;
     const unsigned char* bin_ptr = bin.data();
@@ -91,17 +92,22 @@ cl_program load_binary(cl_context ctx, cl_device_id dev, const std::string& path
     cl_program prog = clCreateProgramWithBinary(ctx, 1, &dev, &bin_len, &bin_ptr, &bin_status, &err);
     if (err == CL_SUCCESS && bin_status == CL_SUCCESS && prog &&
         clBuildProgram(prog, 1, &dev, options.c_str(), nullptr, nullptr) == CL_SUCCESS) {
+        *bin_hash = fnv1a64(bin.data(), bin.size());
         return prog;
     }
     if (prog) clReleaseProgram(prog);
     return nullptr;
 }
 
+// program -> (source key, binary hash) for programs running from a cached binary.
+std::map<cl_program, std::pair<uint64_t, uint64_t>> g_binary_identity;
+
 // Core: try cache → load binary; otherwise compile from source and cache.
 // Used by both OpenCLContext::build_program and the static helper.
 cl_program build_cached_core(cl_context ctx, cl_device_id dev,
                              const std::string& source,
-                             const std::string& options) {
+                             const std::string& options,
+                             bool from_binary) {
     char dev_name[256] = {0};
     char drv_ver [256] = {0};
     clGetDeviceInfo(dev, CL_DEVICE_NAME,    sizeof(dev_name), dev_name, nullptr);
@@ -123,7 +129,9 @@ cl_program build_cached_core(cl_context ctx, cl_device_id dev,
     cl_int err = CL_SUCCESS;
 
     if (cache_dir_ok) {
-        if (cl_program prog = load_binary(ctx, dev, bin_path, options)) {
+        uint64_t bin_hash = 0;
+        if (cl_program prog = load_binary(ctx, dev, bin_path, options, &bin_hash)) {
+            if (from_binary) g_binary_identity[prog] = {cache_key, bin_hash};
             return prog;
         }
     }
@@ -160,8 +168,14 @@ cl_program build_cached_core(cl_context ctx, cl_device_id dev,
                 std::vector<unsigned char> bin(bin_size);
                 unsigned char* bin_ptr = bin.data();
                 if (clGetProgramInfo(program, CL_PROGRAM_BINARIES,
-                                     sizeof(unsigned char*), &bin_ptr, nullptr) == CL_SUCCESS) {
-                    write_file(bin_path, bin.data(), bin_size);
+                                     sizeof(unsigned char*), &bin_ptr, nullptr) == CL_SUCCESS &&
+                    write_file(bin_path, bin.data(), bin_size) && from_binary) {
+                    uint64_t bin_hash = 0;
+                    if (cl_program prog = load_binary(ctx, dev, bin_path, options, &bin_hash)) {
+                        clReleaseProgram(program);
+                        g_binary_identity[prog] = {cache_key, bin_hash};
+                        return prog;
+                    }
                 }
             }
         }
@@ -171,6 +185,8 @@ cl_program build_cached_core(cl_context ctx, cl_device_id dev,
 
 }  // namespace
 
+
+uint64_t nnopt_fnv1a64(const std::string& s) { return fnv1a64(s.data(), s.size()); }
 
 OpenCLContext::OpenCLContext() {}
 
@@ -464,7 +480,7 @@ static std::string make_effective_options(const std::string& options) {
 }
 
 cl_program OpenCLContext::build_program(const std::string& source, const std::string& options) {
-    return build_cached_core(context_, device_, source, make_effective_options(options));
+    return build_cached_core(context_, device_, source, make_effective_options(options), /*from_binary=*/false);
 }
 
 cl_kernel OpenCLContext::shared_kernel(cl_program program, const char* name, cl_int* err) {
@@ -484,15 +500,24 @@ cl_kernel OpenCLContext::shared_kernel(cl_program program, const char* name, cl_
     return k;
 }
 
+std::string OpenCLContext::cached_program_identity(cl_program program) {
+    auto it = g_binary_identity.find(program);
+    if (it == g_binary_identity.end()) return "";
+    char b[64];
+    snprintf(b, sizeof(b), "source %016llx binary %016llx",
+             (unsigned long long)it->second.first, (unsigned long long)it->second.second);
+    return b;
+}
+
 cl_program OpenCLContext::build_cached_program_from_queue(
-    cl_command_queue queue, const std::string& source, const std::string& options) {
+    cl_command_queue queue, const std::string& source, const std::string& options, bool from_binary) {
     cl_context  ctx = nullptr;
     cl_device_id dev = nullptr;
     if (clGetCommandQueueInfo(queue, CL_QUEUE_CONTEXT, sizeof(ctx), &ctx, nullptr) != CL_SUCCESS ||
         clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE,  sizeof(dev), &dev, nullptr) != CL_SUCCESS) {
         return nullptr;
     }
-    return build_cached_core(ctx, dev, source, make_effective_options(options));
+    return build_cached_core(ctx, dev, source, make_effective_options(options), from_binary);
 }
 
 cl_program OpenCLContext::build_program_from_file(const std::string& path, const std::string& options) {
