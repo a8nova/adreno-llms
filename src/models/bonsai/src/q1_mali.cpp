@@ -1,5 +1,6 @@
 #include "q1_mali.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -32,10 +33,15 @@ bool Q1Mali::init(cl_context ctx, cl_device_id dev, cl_command_queue q, const st
     if (e && e[0] == '0') want = false;
     if (e && e[0] == '1') want = true;
     if (!want) return false;
-    if (const char* a = getenv("BONSAI_MALI_AB")) ab_ = atoi(a) == 8 ? 8 : 16;
     if (const char* c = getenv("BONSAI_MALI_CFG")) forced_geom_ = sscanf(c, "%d,%d,%d", &forced_.rpl, &forced_.wg, &forced_.wpt) == 3;
     if (const char* c = getenv("BONSAI_MALI_CHECK")) check_ = c[0] != '0';
-    lut_ = ext.find("cl_arm_integer_dot_product_int8") == std::string::npos || getenv("BONSAI_MALI_LUT") != nullptr;
+    pop_ = ext.find("cl_arm_integer_dot_product_accumulate_int8") == std::string::npos;
+    if (const char* c = getenv("BONSAI_MALI_POP")) pop_ = c[0] == '1';
+    if (pop_) ab_ = 12;
+    size_t wg = 0;
+    clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(wg), &wg, nullptr);
+    big_ = wg >= 1024;   // the larger Valhall cores; Mali-G57 reports 512, Mali-G52 384
+    if (const char* a = getenv("BONSAI_MALI_AB")) ab_ = pop_ ? std::min(16, std::max(8, atoi(a))) : atoi(a) == 8 ? 8 : 16;
 
     std::ifstream f(kernel_dir + "/q1_gemv_mali.cl", std::ios::binary);
     std::stringstream ss; ss << f.rdbuf(); src_ = ss.str();
@@ -43,29 +49,29 @@ bool Q1Mali::init(cl_context ctx, cl_device_id dev, cl_command_queue q, const st
 
     cl_int err = CL_SUCCESS, err2 = CL_SUCCESS;
     const size_t K = (size_t)max_k_, M = (size_t)max_m_;
-    xq_ = clCreateBuffer(ctx_, CL_MEM_READ_WRITE, lut_ ? K * 4 * M * 2 : K * (ab_ / 8) * M, nullptr, &err);
+    xq_ = clCreateBuffer(ctx_, CL_MEM_READ_WRITE, K * 2 * M, nullptr, &err);
     xs_ = clCreateBuffer(ctx_, CL_MEM_READ_WRITE, K / 128 * 8 * M, nullptr, &err2);
     if (err != CL_SUCCESS || err2 != CL_SUCCESS) { fprintf(stderr, "[q1mali] scratch alloc failed: old kernels\n"); return false; }
     on_ = true;
-    if (lut_) fprintf(stderr, "[q1mali] %s: nibble-table kernels (no integer dot product)\n", gpu_.c_str());
+    if (pop_) fprintf(stderr, "[q1mali] %s: bit-plane kernels, %d-bit activations\n", gpu_.c_str(), ab_);
     else      fprintf(stderr, "[q1mali] %s: integer dot product kernels, %d-bit activations\n", gpu_.c_str(), ab_);
     return true;
 }
 
-// Measured with bench/bench_q1_gemv on a Galaxy A16 4G (Mali-G57 MC2), all layers of a token queued
-// back to back. 4 rows per lane share the activation loads; with few rows (up to 2048) 2 rows per lane
-// is faster because more lanes are in flight. 5 and more rows per lane spill registers and are slower.
+// {rows per lane, work-group size, words (or bit planes) per inner turn}. Measured with
+// bench/bench_q1_gemv, all layers of a token queued back to back. More rows per lane share the
+// activation loads but need more registers and leave fewer lanes in flight.
 Q1Mali::Geom Q1Mali::geom(int N, int K, int M) const {
-    (void)K;
     if (forced_geom_) return forced_;
-    if (lut_) return {1, 64, 4};
-    if (M > 1) return {3, 64, 1};
+    if (pop_) return N <= 4096 && K <= 2048 ? Geom{2, 64, 11} : Geom{4, 64, 1};          // Mali-G52 MC2
+    if (big_) return M >= 4 ? Geom{1, 64, 1} : M > 1 ? Geom{1, 64, 2} : Geom{1, 64, 4};   // Mali-G715
+    if (M >= 4) return {3, 64, 1};                                                        // Mali-G57 MC2, MC1
     return N >= 2560 ? Geom{4, 64, 1} : Geom{2, 64, 4};
 }
 
 cl_kernel Q1Mali::kernel(const char* name, int mb, const Geom& g, bool quant) {
     char o[200];
-    snprintf(o, sizeof(o), "-DLUT=%d -DAB=%d -DMB=%d -DRPL=%d -DWG=%d -DWPT=%d%s -cl-fast-relaxed-math", lut_ ? 1 : 0, ab_, mb,
+    snprintf(o, sizeof(o), "-DPOP=%d -DAB=%d -DMB=%d -DRPL=%d -DWG=%d -DWPT=%d%s -cl-fast-relaxed-math", pop_ ? 1 : 0, ab_, mb,
              quant ? 1 : g.rpl, quant ? 64 : g.wg, quant ? 1 : g.wpt, fp16_ ? " -DUSE_FP16=1" : "");
     const std::string key = std::string(name) + o;
     auto it = kernels_.find(key);
@@ -89,17 +95,17 @@ cl_kernel Q1Mali::kernel(const char* name, int mb, const Geom& g, bool quant) {
 
 bool Q1Mali::quantize(int mb, int m_off) {
     if (quantized_ >> m_off & 1u) return true;
-    cl_kernel k = kernel(lut_ ? "q1m_lut" : "q1m_quant", mb, {}, true);
+    cl_kernel k = kernel(pop_ ? "q1m_planes" : "q1m_quant", mb, {}, true);
     if (!k || !x_) return false;
     bool ok = true;
     cl_uint a = 0;
     Q1M_ARG(k, a, x_); ++a;
     Q1M_ARG(k, a, xq_); ++a;
-    if (!lut_) { Q1M_ARG(k, a, xs_); ++a; }
+    Q1M_ARG(k, a, xs_); ++a;
     Q1M_ARG(k, a, k_); ++a;
     Q1M_ARG(k, a, m_off);
-    size_t g[2] = {(size_t)k_ / 4, (size_t)mb}, l[2] = {32, 1};   // lut: one item per nibble; quant: 32 per unit
-    ok = ok && clEnqueueNDRangeKernel(q_, k, lut_ ? 1 : 2, nullptr, g, lut_ ? nullptr : l, 0, nullptr, on_launch ? on_launch(k) : nullptr) == CL_SUCCESS;
+    size_t g[2] = {(size_t)k_ / 4, (size_t)mb}, l[2] = {32, 1};   // 32 lanes per unit
+    ok = ok && clEnqueueNDRangeKernel(q_, k, 2, nullptr, g, l, 0, nullptr, on_launch ? on_launch(k) : nullptr) == CL_SUCCESS;
     if (ok) quantized_ |= 1u << m_off;
     return ok;
 }
@@ -107,14 +113,14 @@ bool Q1Mali::quantize(int mb, int m_off) {
 bool Q1Mali::launch_one(cl_mem bits, cl_mem scales, cl_mem out, int N, int K, int Ntot, int row_off, int out_off, int mb, int m_off) {
     const Geom g = geom(N, K, mb);
     if (N < g.rpl * g.wg) return false;
-    cl_kernel k = kernel(lut_ ? "q1m_gemv_lut" : "q1m_gemv", mb, g, false);
+    cl_kernel k = kernel(pop_ ? "q1m_gemv_pop" : "q1m_gemv", mb, g, false);
     if (!k || !quantize(mb, m_off)) return false;
     bool ok = true;
     cl_uint a = 0;
     Q1M_ARG(k, a, bits); ++a;
     Q1M_ARG(k, a, scales); ++a;
     Q1M_ARG(k, a, xq_); ++a;
-    if (!lut_) { Q1M_ARG(k, a, xs_); ++a; }
+    Q1M_ARG(k, a, xs_); ++a;
     Q1M_ARG(k, a, out); ++a;
     for (int v : {N, K, Ntot, row_off, out_off, m_off}) { Q1M_ARG(k, a, v); ++a; }
     const size_t T = (size_t)g.rpl * g.wg, lws = (size_t)g.wg, gws = ((size_t)N + T - 1) / T * lws;
@@ -124,7 +130,7 @@ bool Q1Mali::launch_one(cl_mem bits, cl_mem scales, cl_mem out, int N, int K, in
 // M tokens as launches of 4, 2 and 1 (more tokens per launch spills registers and is slower).
 bool Q1Mali::launch(cl_mem bits, cl_mem scales, cl_mem out, int N, int K, int Ntot, int row_off, int out_off, int M) {
     for (int m = 0; m < M;) {
-        const int mb = lut_ ? 1 : M - m >= 4 ? 4 : M - m >= 2 ? 2 : 1;
+        const int mb = pop_ ? 1 : M - m >= 4 ? 4 : M - m >= 2 ? 2 : 1;
         if (!launch_one(bits, scales, out, N, K, Ntot, row_off, out_off, mb, m)) return false;
         m += mb;
     }
@@ -172,9 +178,9 @@ bool Q1Mali::gemv(cl_mem bits, cl_mem scales, cl_mem out, int N, int K, int Ntot
     const double e = sr > 0 ? std::sqrt(se / sr) : se;
     uint64_t eb; memcpy(&eb, &e, 8);
     const bool finite = ((eb >> 52) & 0x7FF) != 0x7FF;
-    if (!finite || e > (ab_ == 8 && !lut_ ? 5e-2 : 3e-3)) return off("mismatch", finite ? e : -1);
+    if (!finite || e > (ab_ < 12 ? 5e-2 : 5e-3)) return off("mismatch", finite ? e : -1);
     state_[key] = 1;
-    const Geom g = geom(N, K, M >= 4 ? 4 : M);
+    const Geom g = geom(N, K, pop_ ? 1 : M >= 4 ? 4 : M);
     fprintf(stderr, "[q1mali] N=%d K=%d M=%d checked against the old kernel: rel-rms %.2e (rows/lane %d, wg %d, words/turn %d)\n",
             N, K, M, e, g.rpl, g.wg, g.wpt);
     return true;

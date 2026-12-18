@@ -19,22 +19,21 @@
 //   WG   work-group size
 //   WPT  32-bit weight words per turn of the inner loop (1, 2 or 4). The loop is what stops the
 //        Mali compiler from hoisting every activation load and spilling registers.
-// Needs N >= WG * RPL. GPUs without integer dot product use the LUT kernels at the end.
+// Needs N >= WG * RPL. GPUs without an accumulating integer dot product use the bit-plane
+// kernels at the end.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 #ifdef USE_FP16
 typedef half storage_t;
 #define X1(p, i)          vload_half((i), (p))
-#define X4(p, i)          vload_half4((i), (p))
 #define X_STORE(v, p, i)  vstore_half((v), (i), (p))
 #else
 typedef float storage_t;
 #define X1(p, i)          ((p)[(i)])
-#define X4(p, i)          vload4((i), (p))
 #define X_STORE(v, p, i)  ((p)[(i)] = (v))
 #endif
 
-#if !LUT
+#if !POP
 #pragma OPENCL EXTENSION cl_arm_integer_dot_product_int8 : enable
 #ifdef cl_arm_integer_dot_product_accumulate_int8
 #pragma OPENCL EXTENSION cl_arm_integer_dot_product_accumulate_int8 : enable
@@ -164,36 +163,78 @@ void q1m_gemv(__global const uint4* restrict bits_t,
         X_STORE(acc[j][m], out, (size_t)(m_off + m) * N + out_off + r0 + j * WG);
 }
 
-#else  // LUT: no integer dot product (Mali-G51, G71, G72 and older)
-// For every 4 activations the 16 possible +x/-x sums, then one load and one add per 4 weights.
-// Neighbouring lanes are neighbouring rows and read the same 16-entry table. Table values are kept
-// 64 times smaller so that activations up to about 1e6 cannot overflow fp16.
-__kernel void q1m_lut(__global const storage_t* restrict x, __global half* restrict lut,
-                      const int K, const int m_off) {
-    const int i = (int)get_global_id(0);
-    const float4 v = X4(x + (size_t)m_off * K, i) * 0.015625f;
-    const float4 lo = (float4)(-v.x - v.y, v.x - v.y, v.y - v.x, v.x + v.y);
-    const float4 hi = (float4)(-v.z - v.w, v.z - v.w, v.w - v.z, v.z + v.w);
-    vstore_half16((float16)(lo + hi.x, lo + hi.y, lo + hi.z, lo + hi.w), i, lut + m_off * K * 4);
+#else  // POP: no accumulating integer dot product (Bifrost: Mali-G52, G51, G72, ...)
+// The activations are stored as AB bit planes (two's complement, top plane first) and
+//   sum_{bit=1} xi = sum_k 2^k popcount(w & plane_k),  the top plane counting negative.
+// Uses only core OpenCL. AB 12 is the default: its logits error is already far below fp16 activations.
+__kernel __attribute__((reqd_work_group_size(32, 1, 1)))
+void q1m_planes(__global const storage_t* restrict x,   // [M][K]
+                __global uint4* restrict xq,            // [M][U][AB]
+                __global float2* restrict xs, const int K, const int m_off) {
+    const int u = (int)get_group_id(0), l = (int)get_local_id(0);
+    const int U = K >> 7, base = m_off * U + u;
+    __global const storage_t* p = x + (size_t)m_off * K + u * 128 + l;
+    const float4 v = (float4)(X1(p, 0), X1(p, 32), X1(p, 64), X1(p, 96));
+    const float4 av = fabs(v);
+    __local float lm[32];
+    __local int4 la[32];
+    lm[l] = fmax(fmax(av.x, av.y), fmax(av.z, av.w));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float8 m8 = fmax(fmax(vload8(0, lm), vload8(1, lm)), fmax(vload8(2, lm), vload8(3, lm)));
+    const float4 m4 = fmax(m8.lo, m8.hi);
+    const float mx = fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w));
+    const float top = (float)((1 << (AB - 1)) - 1);
+    la[l] = convert_int4_rte(v * (mx > 0.0f ? top / mx : 0.0f));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (l < AB) {                                       // lane l gathers plane AB - 1 - l
+        uint4 w = (uint4)(0u);
+        #pragma unroll 4
+        for (int i = 0; i < 32; ++i) w |= ((as_uint4(la[i]) >> (uint)(AB - 1 - l)) & 1u) << (uint)i;
+        xq[base * AB + l] = w;
+    } else if (l == 31) {
+        int4 t = (int4)(0);
+        #pragma unroll 4
+        for (int i = 0; i < 32; ++i) t += la[i];
+        const float step = mx / top;
+        xs[base] = (float2)(2.0f * step, step * (float)(t.x + t.y + t.z + t.w));
+    }
 }
+#define UNR _Pragma("unroll")
+// WPT here: bit planes per turn of the inner loop (a divisor of AB - 1).
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
-void q1m_gemv_lut(__global const uint4* restrict bits_t, __global const half* restrict scales_t,
-                  __global const half* restrict lut, __global storage_t* restrict out,
+void q1m_gemv_pop(__global const uint4* restrict bits_t, __global const half* restrict scales_t,
+                  __global const uint4* restrict xq, __global const float2* restrict xs,
+                  __global storage_t* restrict out,
                   const int N, const int K, const int NT, const int row_off,
                   const int out_off, const int m_off) {
-    const int r = min((int)get_group_id(0) * WG, N - WG) + (int)get_local_id(0);
+    const int r0 = min((int)get_group_id(0) * (WG * RPL), N - WG * RPL) + (int)get_local_id(0);
     const int U = K >> 7;
-    float acc = 0.0f;
+    float acc[RPL];
+    UNR for (int j = 0; j < RPL; ++j) acc[j] = 0.0f;
     for (int u = 0; u < U; ++u) {
-        const size_t wi = (size_t)u * NT + (row_off + r);
-        const uint4 b = bits_t[wi];
-        __global const half* L = lut + (size_t)(m_off * U + u) * 512;
-        float p = 0.0f;
-#define NIB(w, g, k) p += vload_half((((w) >> (4 * (k))) & 15u) + (uint)((g) * 8 + (k)) * 16u, L);
-#define WORD(w, g) NIB(w, g, 0) NIB(w, g, 1) NIB(w, g, 2) NIB(w, g, 3) NIB(w, g, 4) NIB(w, g, 5) NIB(w, g, 6) NIB(w, g, 7)
-        WORD(b.x, 0) WORD(b.y, 1) WORD(b.z, 2) WORD(b.w, 3)
-        acc += vload_half(wi, scales_t) * p;
+        const size_t wi = (size_t)u * NT + (row_off + r0);
+        __global const uint4* X = xq + (m_off * U + u) * AB;
+        uint4 b[RPL];
+        int pos[RPL];
+        const uint4 sign = X[0];
+        UNR for (int j = 0; j < RPL; ++j) {
+            b[j] = bits_t[wi + j * WG];
+            const uint4 c = popcount(b[j] & sign);
+            pos[j] = -(int)((c.x + c.y) + (c.z + c.w));
+        }
+        for (int k = 1; k < AB; k += WPT) {
+            UNR for (int v = 0; v < WPT; ++v) {
+                const uint4 pl = X[k + v];
+                UNR for (int j = 0; j < RPL; ++j) {
+                    const uint4 c = popcount(b[j] & pl);
+                    pos[j] = (pos[j] << 1) + (int)((c.x + c.y) + (c.z + c.w));
+                }
+            }
+        }
+        const float2 ss = xs[m_off * U + u];
+        UNR for (int j = 0; j < RPL; ++j)
+            acc[j] += vload_half(wi + j * WG, scales_t) * (ss.x * (float)pos[j] - ss.y);
     }
-    X_STORE(acc * 64.0f, out, (size_t)m_off * N + out_off + r);
+    UNR for (int j = 0; j < RPL; ++j) X_STORE(acc[j], out, (size_t)m_off * N + out_off + r0 + j * WG);
 }
 #endif
