@@ -202,7 +202,7 @@ cl_mem Attention::forward(cl_command_queue queue, cl_mem input, int seq_len, int
 
     // Layout expected by rope_apply_qk: q=[seq_q,q_heads,head_dim], k=[seq_q,kv_heads,head_dim]
     // Our projections are [seq_q, q_dim] and [seq_q, kv_dim], which is the same contiguous layout.
-    // Each work-item handles one (t, hq, d) — no local memory or cross-WI cooperation,
+    // Each work-item owns one (t, hq, pair) — no local memory or cross-WI cooperation,
     // so we let the driver pick lws (passing nullptr is correct for non-cooperative kernels).
     {
         const int seq_q = seq_len;
@@ -218,7 +218,7 @@ cl_mem Attention::forward(cl_command_queue queue, cl_mem input, int seq_len, int
         if (!set_arg_checked(rope_kernel_, 7, sizeof(int), &kv_heads, "num_kv_heads")) return fail();
         if (!set_arg_checked(rope_kernel_, 8, sizeof(int), &head_dim, "head_dim")) return fail();
 
-        size_t gws_rope = (size_t)seq_q * (size_t)q_heads * (size_t)head_dim;
+        size_t gws_rope = (size_t)seq_q * (size_t)q_heads * (size_t)(head_dim / 2);
         err = clEnqueueNDRangeKernel(queue, rope_kernel_, 1, nullptr, &gws_rope, nullptr, 0, nullptr, KernelProfiler::event_for("rope_apply_qk"));
         if (err != CL_SUCCESS) {
             NNOPT_ERROR_FMT("Attention[%d]: rope_apply_qk dispatch failed (%d)", layer_idx_, err);

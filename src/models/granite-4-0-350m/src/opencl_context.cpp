@@ -5,6 +5,159 @@
 #include <sstream>
 #include <iostream>
 #include <cstring>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include <sys/stat.h>
+
+// ──────────────────────────────────────────────────────────────────────
+// Program binary cache — fixes the cold-start TTFT problem (~30 s
+// kernel-JIT compile on first-run, observed on Adreno 620). On first
+// build we save the binary via clGetProgramInfo(CL_PROGRAM_BINARIES);
+// on subsequent builds we load via clCreateProgramWithBinary, which
+// the Adreno compiler treats as already-compiled — TTFT drops to <1s.
+//
+// Cache directory:
+//   - On Android (cwd is the deploy dir under /data/local/tmp/...),
+//     we write to ./kernel_cache/ which is writable.
+//   - On host development we use the same relative path.
+// Cache key: 64-bit FNV-1a hash of (source + "|" + options + "|"
+//   + device_name + "|" + driver_version) so any change invalidates.
+// ──────────────────────────────────────────────────────────────────────
+namespace {
+
+const char* kCacheDir = "kernel_cache";
+
+uint64_t fnv1a64(const void* data, size_t len) {
+    const uint8_t* p = (const uint8_t*)data;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+bool ensure_cache_dir() {
+    struct stat st;
+    if (stat(kCacheDir, &st) == 0) return true;
+    return mkdir(kCacheDir, 0755) == 0;
+}
+
+std::string cache_path(uint64_t key) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s/%016llx.bin", kCacheDir, (unsigned long long)key);
+    return std::string(buf);
+}
+
+bool read_file(const std::string& path, std::vector<unsigned char>* out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    f.seekg(0, std::ios::end);
+    std::streamoff sz = f.tellg();
+    if (sz <= 0) return false;
+    out->resize((size_t)sz);
+    f.seekg(0, std::ios::beg);
+    f.read(reinterpret_cast<char*>(out->data()), sz);
+    return f.good() || f.eof();
+}
+
+bool write_file(const std::string& path, const unsigned char* data, size_t len) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    f.write(reinterpret_cast<const char*>(data), (std::streamsize)len);
+    return f.good();
+}
+
+// Core: try cache → load binary; otherwise compile from source and cache.
+// Used by both OpenCLContext::build_program and the static helper.
+cl_program build_cached_core(cl_context ctx, cl_device_id dev,
+                             const std::string& source,
+                             const std::string& options) {
+    char dev_name[256] = {0};
+    char drv_ver [256] = {0};
+    clGetDeviceInfo(dev, CL_DEVICE_NAME,    sizeof(dev_name), dev_name, nullptr);
+    clGetDeviceInfo(dev, CL_DRIVER_VERSION, sizeof(drv_ver),  drv_ver,  nullptr);
+
+    std::string key_str;
+    key_str.reserve(source.size() + options.size() + 600);
+    key_str += source;
+    key_str += '|';
+    key_str += options;
+    key_str += '|';
+    key_str += dev_name;
+    key_str += '|';
+    key_str += drv_ver;
+    uint64_t cache_key = fnv1a64(key_str.data(), key_str.size());
+
+    bool cache_dir_ok = ensure_cache_dir();
+    std::string bin_path = cache_path(cache_key);
+    cl_int err = CL_SUCCESS;
+
+    if (cache_dir_ok) {
+        std::vector<unsigned char> bin;
+        if (read_file(bin_path, &bin) && !bin.empty()) {
+            const unsigned char* bin_ptr = bin.data();
+            size_t bin_len = bin.size();
+            cl_int bin_status = CL_SUCCESS;
+            cl_program prog = clCreateProgramWithBinary(
+                ctx, 1, &dev, &bin_len, &bin_ptr, &bin_status, &err);
+            if (err == CL_SUCCESS && bin_status == CL_SUCCESS && prog) {
+                err = clBuildProgram(prog, 1, &dev, options.c_str(),
+                                     nullptr, nullptr);
+                if (err == CL_SUCCESS) {
+                    return prog;
+                }
+                clReleaseProgram(prog);
+            } else if (prog) {
+                clReleaseProgram(prog);
+            }
+        }
+    }
+
+    const char* src_ptr = source.c_str();
+    size_t src_len = source.size();
+    cl_program program = clCreateProgramWithSource(ctx, 1, &src_ptr, &src_len, &err);
+    if (err != CL_SUCCESS) {
+        NNOPT_ERROR_FMT("clCreateProgramWithSource failed (err=%d)", (int)err);
+        return nullptr;
+    }
+    err = clBuildProgram(program, 1, &dev, options.c_str(), nullptr, nullptr);
+    if (err != CL_SUCCESS) {
+        NNOPT_ERROR_FMT("clBuildProgram FAILED (err=%d)", (int)err);
+        size_t log_size = 0;
+        clGetProgramBuildInfo(program, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
+        if (log_size > 0) {
+            std::vector<char> log(log_size + 1, 0);
+            clGetProgramBuildInfo(program, dev, CL_PROGRAM_BUILD_LOG, log_size, log.data(), nullptr);
+            fprintf(stderr, "OpenCL Build Log: %s\n", log.data());
+            fflush(stderr);
+        }
+        clReleaseProgram(program);
+        return nullptr;
+    }
+
+    if (cache_dir_ok) {
+        cl_uint num_devs = 0;
+        clGetProgramInfo(program, CL_PROGRAM_NUM_DEVICES, sizeof(num_devs), &num_devs, nullptr);
+        if (num_devs == 1) {
+            size_t bin_size = 0;
+            clGetProgramInfo(program, CL_PROGRAM_BINARY_SIZES, sizeof(bin_size), &bin_size, nullptr);
+            if (bin_size > 0) {
+                std::vector<unsigned char> bin(bin_size);
+                unsigned char* bin_ptr = bin.data();
+                if (clGetProgramInfo(program, CL_PROGRAM_BINARIES,
+                                     sizeof(unsigned char*), &bin_ptr, nullptr) == CL_SUCCESS) {
+                    write_file(bin_path, bin.data(), bin_size);
+                }
+            }
+        }
+    }
+    return program;
+}
+
+}  // namespace
 
 OpenCLContext::OpenCLContext() {}
 
@@ -38,7 +191,10 @@ bool OpenCLContext::initialize(int platform_idx, int device_idx) {
     context_ = clCreateContext(nullptr, 1, &device_, nullptr, nullptr, &err);
     if (err != CL_SUCCESS) return false;
 
-    queue_ = clCreateCommandQueue(context_, device_, CL_QUEUE_PROFILING_ENABLE, &err);
+    // Timestamps on every kernel cost time, so only when the profiler is on.
+    const char* prof = std::getenv("NNOPT_PROFILE");
+    queue_ = clCreateCommandQueue(context_, device_,
+                                  (prof && prof[0] != '\0' && prof[0] != '0') ? CL_QUEUE_PROFILING_ENABLE : 0, &err);
 
     // ── One-time device banner (matches mms-tts format). Always shown — it's
     // small + useful. Debug builds additionally dump the full extensions list.
@@ -105,16 +261,6 @@ bool OpenCLContext::initialize(int platform_idx, int device_idx) {
 }
 
 cl_program OpenCLContext::build_program(const std::string& source, const std::string& options) {
-    cl_int err;
-    const char* src_ptr = source.c_str();
-    size_t src_len = source.size();
-
-    cl_program program = clCreateProgramWithSource(context_, 1, &src_ptr, &src_len, &err);
-    if (err != CL_SUCCESS) {
-        NNOPT_ERROR_FMT("clCreateProgramWithSource failed (err=%d)", (int)err);
-        return nullptr;
-    }
-
     // Forward host-side dtype to the kernel preamble. Without this, every
     // scaffold-emitted and agent-written kernel falls through to the fp32
     // path of `#ifdef USE_FP16` and reads garbage from cl_half buffers.
@@ -125,23 +271,7 @@ cl_program OpenCLContext::build_program(const std::string& source, const std::st
         effective_options += "-D USE_FP16=1";
     }
 #endif
-
-    err = clBuildProgram(program, 1, &device_, effective_options.c_str(), nullptr, nullptr);
-    if (err != CL_SUCCESS) {
-        NNOPT_ERROR_FMT("clBuildProgram FAILED (err=%d)", (int)err);
-        size_t log_size = 0;
-        clGetProgramBuildInfo(program, device_, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
-        if (log_size > 0) {
-            std::vector<char> log(log_size + 1, 0);
-            clGetProgramBuildInfo(program, device_, CL_PROGRAM_BUILD_LOG, log_size, log.data(), nullptr);
-            fprintf(stderr, "OpenCL Build Log: %s\n", log.data());
-            fflush(stderr);
-        }
-        clReleaseProgram(program);
-        return nullptr;
-    }
-
-    return program;
+    return build_cached_core(context_, device_, source, effective_options);
 }
 
 cl_program OpenCLContext::build_program_from_file(const std::string& path, const std::string& options) {

@@ -95,9 +95,10 @@ private:
     std::unique_ptr<LayerNorm> post_attention_layernorm_[MODEL_CONFIG::NUM_LAYERS];
     std::unique_ptr<SharedMlp> shared_mlp_[MODEL_CONFIG::NUM_LAYERS];
 
+    cl_mem last_hidden_row_(cl_command_queue queue, cl_mem rows, int seq_len);
+
     // Persistent logits scratch buffer (Step 6) — was clCreateBuffer'd per
-    // forward call. Geometric growth, sized in seq_len*vocab. Released in
-    // destructor.
+    // forward call. Holds one row of scores. Released in destructor.
     cl_mem logits_buf_ = nullptr;
     size_t logits_buf_cap_bytes_ = 0;
 

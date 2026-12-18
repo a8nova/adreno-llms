@@ -16,6 +16,13 @@
 // q layout: [seq_q, num_q_heads, head_dim]
 // k layout: [seq_q, num_kv_heads, head_dim]
 // cos, sin layout: [seq_total_k, head_dim]
+//
+// Rotation mixes element d with element d + head_dim/2, so one work-item owns the
+// whole pair: it reads both values, then writes both. (One work-item per element
+// let a work-item read its partner after another had already rotated it.) A k row
+// is shared by num_q_heads/num_kv_heads query heads and is rotated by the first
+// of them only, not once per query head.
+// Global size: seq_q * num_q_heads * head_dim/2.
 __kernel void rope_apply_qk(
     __global storage_t* q,
     __global storage_t* k,
@@ -27,56 +34,31 @@ __kernel void rope_apply_qk(
     int num_kv_heads,
     int head_dim) {
   int gid = (int)get_global_id(0);
-  int total = seq_q * num_q_heads * head_dim;
-  if (gid >= total) return;
+  int half_dim = head_dim / 2;
+  if (gid >= seq_q * num_q_heads * half_dim) return;
 
-  int d = gid % head_dim;
-  int tmp = gid / head_dim;
+  int d = gid % half_dim;
+  int tmp = gid / half_dim;
   int hq = tmp % num_q_heads;
   int t = tmp / num_q_heads;
 
-  int abs_pos = start_pos + t;
-  int cs_base = abs_pos * head_dim + d;
-  float c = (float)LOAD(cos, cs_base);
-  float s = (float)LOAD(sin, cs_base);
+  int cs_base = (start_pos + t) * head_dim;
+  float c1 = (float)LOAD(cos, cs_base + d),            s1 = (float)LOAD(sin, cs_base + d);
+  float c2 = (float)LOAD(cos, cs_base + d + half_dim), s2 = (float)LOAD(sin, cs_base + d + half_dim);
 
-  // HF apply_rotary_pos_emb uses rotate_half(x):
-  //   x1 = x[..., :half]
-  //   x2 = x[..., half:]
-  //   rotate_half(x) = [-x2, x1]
-  // and then: x * cos + rotate_half(x) * sin
-  int half_dim = head_dim / 2;
+  // HF apply_rotary_pos_emb: x * cos + rotate_half(x) * sin, rotate_half(x) = [-x2, x1]
+  int qb = (t * num_q_heads + hq) * head_dim + d;
+  float x1 = (float)LOAD(q, qb), x2 = (float)LOAD(q, qb + half_dim);
+  STORE(q, qb, x1 * c1 - x2 * s1);
+  STORE(q, qb + half_dim, x2 * c2 + x1 * s2);
 
-  // q always has num_q_heads
-  int q_base = (t * num_q_heads + hq) * head_dim;
-  int q_idx = q_base + d;
-  float qv = (float)LOAD(q, q_idx);
-  float q_rot;
-  if (d < half_dim) {
-    // -x2
-    q_rot = -(float)LOAD(q, q_base + d + half_dim);
-  } else {
-    // x1
-    q_rot = (float)LOAD(q, q_base + d - half_dim);
-  }
-  float q_out = qv * c + q_rot * s;
-  STORE(q, q_idx, q_out);
-
-  // k has num_kv_heads; map query head -> kv head group
   int nrep = num_q_heads / num_kv_heads;
-  int hk = hq / nrep;
-  if (hk < num_kv_heads) {
-    int k_base = (t * num_kv_heads + hk) * head_dim;
-    int k_idx = k_base + d;
-    float kv = (float)LOAD(k, k_idx);
-    float k_rot;
-    if (d < half_dim) {
-      k_rot = -(float)LOAD(k, k_base + d + half_dim);
-    } else {
-      k_rot = (float)LOAD(k, k_base + d - half_dim);
-    }
-    float k_out = kv * c + k_rot * s;
-    STORE(k, k_idx, k_out);
+  if (hq % nrep == 0) {
+    int kb = (t * num_kv_heads + hq / nrep) * head_dim + d;
+    x1 = (float)LOAD(k, kb);
+    x2 = (float)LOAD(k, kb + half_dim);
+    STORE(k, kb, x1 * c1 - x2 * s1);
+    STORE(k, kb + half_dim, x2 * c2 + x1 * s2);
   }
 }
 
