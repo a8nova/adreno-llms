@@ -317,6 +317,14 @@ bool Model::set_image(const std::vector<uint8_t>& rgb_u8, int width, int height)
     image_grid_w_ = proc_out.grid_w;
     image_thumbnail_h_ = proc_out.thumbnail_h / MODEL_CONFIG::ENCODER_PATCH_SIZE;
     image_thumbnail_w_ = proc_out.thumbnail_w / MODEL_CONFIG::ENCODER_PATCH_SIZE;
+    if (proc_out.grid_h * proc_out.grid_w == 1 && !proc_out.tiles.empty()) {
+        // Photo that is not split: the one resized picture yields
+        // (spatial_h/2)*(spatial_w/2) features, which is 256 only for a square.
+        // Hand its real size to the prompt builder (same meaning as the size the
+        // HF processor uses for rows == cols == 1).
+        image_thumbnail_h_ = proc_out.tiles[0].spatial_h;
+        image_thumbnail_w_ = proc_out.tiles[0].spatial_w;
+    }
     NNOPT_CHECKPOINT_FMT("Model::set_image: %d tiles, grid=%dx%d, thumbnail=%dx%d",
                          (int)proc_out.tiles.size(), proc_out.grid_h, proc_out.grid_w,
                          proc_out.thumbnail_h, proc_out.thumbnail_w);

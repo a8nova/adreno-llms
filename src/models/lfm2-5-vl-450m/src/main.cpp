@@ -114,6 +114,13 @@ static std::vector<Tokenizer::ChatMsg> load_history_msgs(const std::string& path
     return turns;
 }
 
+// model.forward() reports a failure as an all-zero logits row. Sampling it would
+// print fluent-looking nonsense, so callers check for it first.
+static bool forward_failed(const std::vector<float>& logits) {
+    for (float v : logits) if (v != 0.0f) return false;
+    return true;
+}
+
 int main(int argc, char** argv) {
     // (No version banner — debug_utils does not define one, and emitting an
     // undefined macro here was breaking every fresh-port build.)
@@ -426,10 +433,12 @@ int main(int argc, char** argv) {
             const auto t_prefill_0 = std::chrono::steady_clock::now();
             std::vector<float> logits = model.forward(prompt_ids, /*start_pos=*/0);
             const auto t_first = std::chrono::steady_clock::now();
+            const bool turn_ok = !forward_failed(logits);
+            if (!turn_ok) std::fprintf(stderr, "turn failed: the model produced no result, no reply is printed\n");
 
             std::vector<int32_t> generated;
             generated.reserve(MAX_DECODE_PER_TURN);
-            for (int step = 0; step < MAX_DECODE_PER_TURN; ++step) {
+            for (int step = 0; turn_ok && step < MAX_DECODE_PER_TURN; ++step) {
                 int next;
                 if (!logits.empty()) { next = sampler.sample(logits, generated); logits.clear(); }
                 else                 { next = model.read_greedy_result(); }
@@ -536,6 +545,10 @@ int main(int argc, char** argv) {
     bench.mark_prefill_start();
     // Prefill always uses full logits path (needed for first sample + debug).
     std::vector<float> logits = model.forward(prompt_ids, /*start_pos=*/0);
+    if (forward_failed(logits)) {
+        NNOPT_ERROR("prefill failed, no reply is printed");
+        return 1;
+    }
     std::vector<int32_t> generated_so_far;
     for (int step = 0; step < max_new_tokens; ++step) {
         int next;
