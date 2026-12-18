@@ -21,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <unistd.h>
 
 namespace {
 
@@ -627,8 +628,20 @@ static size_t env_mb(const char* name, size_t def_mb) {
 }
 static size_t voc_tile_bytes() { static const size_t v = env_mb("NNOPT_VOC_TILE_MB", 8); return v; }
 static size_t voc_inflight_bytes() { static const size_t v = env_mb("NNOPT_VOC_INFLIGHT_MB", 32); return v; }
-static bool voc_tiled_enabled() {
-  static const bool on = [] { const char* e = std::getenv("NNOPT_VOC_TILE"); return !(e && e[0] == '0'); }();
+// Slices are faster on Mali and on an Adreno 620. A big Adreno runs one large matrix much faster than
+// many small ones (Adreno 740, 15.6 s of sound: 3.5 s instead of 6.2 s), so with at least 4 compute
+// units and more than 5.5 GB of memory it keeps the one-matrix path, in windows twice as long.
+static bool voc_tiled_enabled(cl_device_id dev) {
+  static const bool on = [dev] {
+    if (const char* e = std::getenv("NNOPT_VOC_TILE")) return e[0] != '0';
+    char vendor[128] = {0};
+    if (dev) clGetDeviceInfo(dev, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr);
+    const bool adreno = std::strstr(vendor, "QUALCOMM") || std::strstr(vendor, "Qualcomm");
+    const long long ram = (long long)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+    cl_uint units = 0;
+    if (dev) clGetDeviceInfo(dev, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(units), &units, nullptr);
+    return !(adreno && units >= 4 && ram > 5500LL * 1000 * 1000);
+  }();
   return on;
 }
 
@@ -1023,7 +1036,7 @@ static cl_mem conv1d_gemm_impl(OpenCLContext& cl_ctx,
     const char* env = std::getenv("NNOPT_VOC_FUSED_BIAS");
     s_fused_bias = (env && env[0] == '0') ? 0 : 1;
   }
-  if (voc_tiled_enabled()) {
+  if (voc_tiled_enabled(cl_ctx.device())) {
     cl_mem y = conv1d_tiled(cl_ctx, queue, in, w, b, C_in, C_out, L_in, L_out,
                             K, stride, padding, dilation, has_bias, leaky_in, residual_add, label);
     if (y) return y;
@@ -1662,7 +1675,7 @@ static cl_mem convt1d(OpenCLContext& cl_ctx,
     const char* env = std::getenv("NNOPT_CONVT_NAIVE");
     s_use_gemm = (env && env[0] == '1') ? 0 : 1;
   }
-  if (s_use_gemm && dilation == 1 && voc_tiled_enabled()) {
+  if (s_use_gemm && dilation == 1 && voc_tiled_enabled(cl_ctx.device())) {
     cl_mem r = convt1d_tiled(cl_ctx, queue, in, w, b, C_in, C_out, L_in, K, stride, padding,
                              has_bias, label, out_L_out);
     if (r) return r;
@@ -2473,13 +2486,13 @@ extern "C" int op_Vocoder(OpenCLContext& cl_ctx,
                            int T_mel,
                            std::vector<int16_t>& out_pcm) {
   constexpr int kMargin = 16;
-  static const int kMaxFrames = [] {
-    const char* e = std::getenv("NNOPT_VOC_WINDOW");     // frames; 0 = one pass
-    const int v = e ? std::atoi(e) : 576;
+  static const int kMaxFrames = [&cl_ctx] {
+    const char* e = std::getenv("NNOPT_VOC_WINDOW");     // frames of 16 ms; 0 = one pass
+    const int v = e ? std::atoi(e) : voc_tiled_enabled(cl_ctx.device()) ? 576 : 1152;
     return v <= 0 ? 0 : std::max(v, 4 * kMargin);
   }();
   int W = T_mel, n_win = 1;
-  if (kMaxFrames > 0 && T_mel > kMaxFrames && B == 1 && queue && mel_in && voc_tiled_enabled()) {
+  if (kMaxFrames > 0 && T_mel > kMaxFrames && B == 1 && queue && mel_in) {
     const int useful = kMaxFrames - 2 * kMargin;
     n_win = (T_mel - 2 * kMargin + useful - 1) / useful;
     W = (T_mel - 2 * kMargin + n_win - 1) / n_win + 2 * kMargin;
