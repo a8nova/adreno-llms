@@ -1,12 +1,14 @@
 // Tokenizer method bodies (moved verbatim out of tokenizer.h).
 #include "tokenizer.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
 
 #include "json_mini.h"
+#include "unicode_ranges.h"
 
 void Tokenizer::load(const std::string& tokenizer_json_path) {
     std::ifstream f(tokenizer_json_path);
@@ -115,22 +117,24 @@ void Tokenizer::append_utf8(std::string& s, uint32_t cp) {
 }
 
 // ---- pre-tokenizer scanner over raw text codepoints ----
-bool Tokenizer::is_space_cp(uint32_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B ||
-           c == 0x0C || c == 0xA0 || c == 0x2028 || c == 0x2029 ||
-           (c >= 0x2000 && c <= 0x200A) || c == 0x3000;
+template <size_t N>
+static bool in_ranges(const uint32_t (&r)[N][2], uint32_t c) {
+    const auto* e = std::upper_bound(r, r + N, c, [](uint32_t v, const uint32_t (&x)[2]) { return v < x[0]; });
+    return e != r && c <= e[-1][1];
 }
-bool Tokenizer::is_digit_cp(uint32_t c) { return c >= '0' && c <= '9'; }
+
+bool Tokenizer::is_space_cp(uint32_t c) {
+    return c == ' ' || (c >= 0x09 && c <= 0x0D) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F ||
+           c == 0x205F || c == 0x3000;
+}
+// The model's splitting rule is \p{L} / \p{N}. Anything else must not count as a letter: with the
+// Arabic question mark taken for one, the last word of every Arabic question was cut wrong.
+bool Tokenizer::is_digit_cp(uint32_t c) {
+    return c < 0x80 ? c >= '0' && c <= '9' : in_ranges(kNumbers, c);
+}
 bool Tokenizer::is_letter_cp(uint32_t c) {
-    if (c < 0x80) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-    if (is_space_cp(c)) return false;
-    // approximation: general punctuation/symbol blocks are not letters
-    if ((c >= 0x2000 && c <= 0x206F) || (c >= 0x20A0 && c <= 0x2BFF) ||
-        (c >= 0x3000 && c <= 0x303F) || (c >= 0xFE30 && c <= 0xFE4F) ||
-        (c >= 0xFF01 && c <= 0xFF20) || (c >= 0xA1 && c <= 0xBF) ||
-        c == 0xD7 || c == 0xF7)
-        return false;
-    return true;
+    return c < 0x80 ? (c | 32) >= 'a' && (c | 32) <= 'z' : in_ranges(kLetters, c);
 }
 
 void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out) const {
@@ -195,23 +199,12 @@ void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out) con
                 piece(p, e); p = e; continue;
             }
         }
-        // 5. \s*[\r\n]+
+        // 5. \s*[\r\n]+ : the whitespace run up to its last line break
         {
-            size_t q = p, lastnl = SIZE_MAX;
-            while (q < N && is_space_cp(cps[q])) {
-                if (cps[q] == '\r' || cps[q] == '\n') lastnl = q;
-                else if (lastnl != SIZE_MAX) break;
-                ++q;
-            }
-            if (lastnl != SIZE_MAX) {
-                // include trailing run of \r\n only up to last consecutive nl
-                size_t e = p;
-                size_t run_end = p;
-                while (run_end < N && is_space_cp(cps[run_end]) &&
-                       run_end <= lastnl) ++run_end;
-                e = run_end;
-                piece(p, e); p = e; continue;
-            }
+            size_t e = p;
+            for (size_t q = p; q < N && is_space_cp(cps[q]); ++q)
+                if (cps[q] == '\r' || cps[q] == '\n') e = q + 1;
+            if (e > p) { piece(p, e); p = e; continue; }
         }
         // 6. \s+(?!\S)  |  7. \s+
         if (is_space_cp(cps[p])) {
