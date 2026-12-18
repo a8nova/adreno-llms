@@ -187,7 +187,8 @@ bool resize_rgb_u8(const uint8_t* in, int H_in, int W_in,
 bool lfm2_vl_preprocess_image(
     const std::vector<uint8_t>& rgb_in,
     int H_in, int W_in,
-    Lfm2VlImageProcessorOutput& out) {
+    Lfm2VlImageProcessorOutput& out,
+    bool allow_split) {
 
     NNOPT_CHECKPOINT_FMT("lfm2_vl_preprocess_image: H=%d W=%d", H_in, W_in);
     out.tiles.clear();
@@ -216,7 +217,7 @@ bool lfm2_vl_preprocess_image(
     const int max_image_tokens = MODEL_CONFIG::MAX_IMAGE_TOKENS;
     const double max_pixels_tol = static_cast<double>(MODEL_CONFIG::MAX_PIXELS_TOLERANCE);
     const bool use_thumbnail = MODEL_CONFIG::USE_THUMBNAIL;
-    const bool do_splitting = MODEL_CONFIG::DO_IMAGE_SPLITTING;
+    const bool do_splitting = MODEL_CONFIG::DO_IMAGE_SPLITTING && allow_split;
 
     // 1. Compute thumbnail target via smart_resize.
     auto wh = smart_resize(H_in, W_in, downsample,

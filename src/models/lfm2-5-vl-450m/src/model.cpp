@@ -14,6 +14,7 @@
 #include <CL/cl.h>
 #include <vector>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 
@@ -281,6 +282,19 @@ bool Model::initialize() {
     return true;
 }
 
+// Should a large photo be cut into 512 px tiles plus a thumbnail (up to 11
+// encoder passes, about 1800 prompt tokens for 1600x1200), or resized once to at
+// most 256 tokens? Both are modes of the official Lfm2VlImageProcessorFast
+// (do_image_splitting true / false). Tiles read small print better, but cost
+// about 100 s before the first word on a Mali-G57 MC2. So: tiles on Adreno as
+// before, one resized picture elsewhere. NNOPT_VLM_SPLIT=1/0 overrides.
+static bool split_large_photos(const OpenCLContext& cl_ctx) {
+    if (const char* e = std::getenv("NNOPT_VLM_SPLIT")) {
+        if (*e) return e[0] != '0';
+    }
+    return cl_ctx.device_name().find("Adreno") != std::string::npos;
+}
+
 bool Model::set_image(const std::vector<uint8_t>& rgb_u8, int width, int height) {
     NNOPT_CHECKPOINT("Model::set_image() — VLM multi-tile pipeline");
     image_features_.clear();
@@ -308,7 +322,7 @@ bool Model::set_image(const std::vector<uint8_t>& rgb_u8, int width, int height)
 
     // Step 1: multi-tile image processor (CPU-side resize + tile splitting)
     Lfm2VlImageProcessorOutput proc_out;
-    if (!lfm2_vl_preprocess_image(rgb_u8, height, width, proc_out)) {
+    if (!lfm2_vl_preprocess_image(rgb_u8, height, width, proc_out, split_large_photos(cl_ctx_))) {
         NNOPT_ERROR("Model::set_image: image preprocessor failed");
         vision_pool_guard();
         return false;
