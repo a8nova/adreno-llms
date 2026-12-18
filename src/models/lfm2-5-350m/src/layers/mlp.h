@@ -32,11 +32,11 @@ private:
   cl_mem w2_ = nullptr;
   cl_mem w3_ = nullptr;
 
-  // Persistent activation buffers — borrowed handle on return.
+  // Activation buffers borrowed from SharedScratch (one set for all layers), re-fetched by
+  // ensure_buffers_() on every forward().
   cl_mem buf_gate_ = nullptr;  // [seq, I]
   cl_mem buf_up_   = nullptr;  // [seq, I]
   cl_mem buf_out_  = nullptr;  // [seq, H]
-  int    buf_seq_capacity_ = 0;
   int    intermediate_size_ = 0;
   bool   ensure_buffers_(int seq_len);
 };

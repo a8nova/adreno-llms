@@ -88,16 +88,13 @@ private:
     cl_mem q_ln_w_ = nullptr;
     cl_mem k_ln_w_ = nullptr;
 
-    // Persistent activation buffers — borrowed handle on return.
+    // Activation buffers borrowed from SharedScratch (one set for all layers), re-fetched by
+    // ensure_buffers_() on every forward().
     cl_mem buf_q_         = nullptr;  // [seq_q, Q_DIM]
     cl_mem buf_k_         = nullptr;  // [seq_q, KV_DIM]
     cl_mem buf_v_         = nullptr;  // [seq_q, KV_DIM]
-    cl_mem buf_q_norm_tmp_ = nullptr; // [seq_q, Q_DIM]   for q_layernorm
-    cl_mem buf_k_norm_tmp_ = nullptr; // [seq_q, KV_DIM]  for k_layernorm
     cl_mem buf_scores_    = nullptr;  // [QH, seq_q, seq_k_max]
     cl_mem buf_attn_out_  = nullptr;  // [seq_q, Q_DIM]
     cl_mem buf_proj_      = nullptr;  // [seq_q, H]
-    int    buf_seq_q_capacity_ = 0;
-    int    buf_seq_k_capacity_ = 0;
     bool   ensure_buffers_(int seq_q, int seq_k);
 };

@@ -2,6 +2,7 @@
 #include "layers/operator_norm.h"
 #include "debug_utils.h"
 #include "kernel_profiler.h"
+#include "shared_scratch.h"
 #include "utils.h"
 #include "model_config.h"
 #include <CL/cl.h>
@@ -14,7 +15,6 @@ OperatorNorm::OperatorNorm(OpenCLContext& cl_ctx, Weights& weights, const std::s
 OperatorNorm::~OperatorNorm() {
   if (kernel_) clReleaseKernel(kernel_);
   if (program_) clReleaseProgram(program_);
-  if (buf_out_) clReleaseMemObject(buf_out_);
 }
 
 bool OperatorNorm::initialize() {
@@ -22,7 +22,7 @@ bool OperatorNorm::initialize() {
   program_ = cl_ctx_.build_program_from_file("kernels/rmsnorm.cl");
   if (!program_) return false;
   cl_int err = CL_SUCCESS;
-  kernel_ = clCreateKernel(program_, "rmsnorm_forward", &err);
+  kernel_ = cl_ctx_.shared_kernel(program_, "rmsnorm_forward", &err);
   if (err != CL_SUCCESS) {
     NNOPT_ERROR_FMT("OperatorNorm: clCreateKernel(rmsnorm_forward) failed: %d", (int)err);
     return false;
@@ -45,15 +45,10 @@ cl_mem OperatorNorm::forward(cl_command_queue queue, cl_mem input, int seq_len) 
   cl_context ctx = cl_ctx_.context();
 
   const int hidden = MODEL_CONFIG::HIDDEN_SIZE;
-  const size_t out_bytes = (size_t)seq_len * (size_t)hidden * sizeof(nnopt_storage_t);
-  // Persistent output buffer — lazy-grow.
-  if (seq_len > buf_seq_capacity_ || !buf_out_) {
-    if (buf_out_) { clReleaseMemObject(buf_out_); buf_out_ = nullptr; }
-    buf_out_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, out_bytes, nullptr, &err);
-    if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("OperatorNorm: alloc buf_out: %d", err); return nullptr; }
-    buf_seq_capacity_ = seq_len;
-  }
-  cl_mem out = buf_out_;
+  // Output shared by every norm: each one is read by the op right after it, before the next norm runs.
+  const size_t out_bytes = SharedScratch::rows(seq_len) * (size_t)hidden * sizeof(nnopt_storage_t);
+  cl_mem out = SharedScratch::get(ctx, "norm.out", out_bytes, &err);
+  if (!out) { NNOPT_ERROR_FMT("OperatorNorm: alloc buf_out: %d", err); return nullptr; }
 
   cl_mem weight = weights_.get_buffer(prefix_ + ".weight");
   if (!weight) {

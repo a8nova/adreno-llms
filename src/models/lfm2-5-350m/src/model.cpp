@@ -8,6 +8,7 @@
 #include "model_config.h"
 #include "utils.h"
 #include "gemm_q4.h"
+#include "shared_scratch.h"
 
 #include <clblast.h>
 
@@ -32,6 +33,7 @@ Model::~Model() {
   if (buf_logits_)          clReleaseMemObject(buf_logits_);
   if (buf_last_hidden_)     clReleaseMemObject(buf_last_hidden_);
   if (utils_program_) clReleaseProgram(utils_program_);
+  SharedScratch::release_all();
 }
 
 static cl_mem ensure_logits_buf(cl_context ctx, cl_mem& buf, int& cap, int seq_len) {

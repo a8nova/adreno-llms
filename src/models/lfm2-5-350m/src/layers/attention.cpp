@@ -11,12 +11,14 @@
 
 #include "layers/attention.h"
 #include "opencl_context.h"
+#include "shared_scratch.h"
 #include "weights.h"
 #include "debug_utils.h"
 #include "kernel_profiler.h"
 #include "utils.h"
 #include "model_config.h"
 #include <clblast.h>
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -43,80 +45,34 @@ Attention::~Attention() {
     if (attn_program_) clReleaseProgram(attn_program_);
     if (rmsnorm_kernel_) clReleaseKernel(rmsnorm_kernel_);
     if (rmsnorm_program_) clReleaseProgram(rmsnorm_program_);
-    if (buf_q_) clReleaseMemObject(buf_q_);
-    if (buf_k_) clReleaseMemObject(buf_k_);
-    if (buf_v_) clReleaseMemObject(buf_v_);
-    if (buf_q_norm_tmp_) clReleaseMemObject(buf_q_norm_tmp_);
-    if (buf_k_norm_tmp_) clReleaseMemObject(buf_k_norm_tmp_);
-    if (buf_scores_) clReleaseMemObject(buf_scores_);
-    if (buf_attn_out_) clReleaseMemObject(buf_attn_out_);
-    if (buf_proj_) clReleaseMemObject(buf_proj_);
 }
-
-static cl_mem s_scores_shared = nullptr;
-static size_t s_scores_shared_elems = 0;
 
 bool Attention::ensure_buffers_(int seq_q, int seq_k) {
     const int H = MODEL_CONFIG::HIDDEN_SIZE;
     const int QH = MODEL_CONFIG::NUM_ATTENTION_HEADS;
     const int KVH = MODEL_CONFIG::NUM_KEY_VALUE_HEADS;
     const int D = MODEL_CONFIG::HEAD_DIM;
-    const int Q_DIM = QH * D;
-    const int KV_DIM = KVH * D;
 
     cl_context ctx = cl_ctx_.context();
     cl_int err = CL_SUCCESS;
+    auto get = [&](cl_mem* dst, const char* name, size_t elems) {
+        *dst = SharedScratch::get(ctx, name, elems * sizeof(nnopt_storage_t), &err);
+        if (!*dst) NNOPT_ERROR_FMT("Attention[%d]: alloc %s failed: %d", layer_idx_, name, (int)err);
+        return *dst != nullptr;
+    };
 
-    // Scores [QH, seq_q, seq_k] live in ONE scratch buffer shared by every attention layer
-    // (layers run one after another on the in-order queue, so they never overlap). It is sized
-    // by the element count actually needed, so a multi-token prefill chunk at a long context
-    // grows it once instead of each layer holding its own copy. Decode keeps 2x seq_k headroom
-    // so it does not reallocate every token. Each layer holds its own reference.
-    {
-        const size_t need = (size_t)QH * (size_t)seq_q * (size_t)seq_k;
-        if (!s_scores_shared || need > s_scores_shared_elems) {
-            const size_t elems = (size_t)QH * std::max<size_t>(std::max<size_t>((size_t)seq_q * seq_k, (size_t)seq_k * 2), 64);
-            if (s_scores_shared) { clReleaseMemObject(s_scores_shared); s_scores_shared = nullptr; s_scores_shared_elems = 0; }
-            s_scores_shared = clCreateBuffer(ctx, CL_MEM_READ_WRITE, elems * sizeof(nnopt_storage_t), nullptr, &err);
-            if (err != CL_SUCCESS || !s_scores_shared) { s_scores_shared = nullptr; return false; }
-            s_scores_shared_elems = elems;
-        }
-        if (buf_scores_ != s_scores_shared) {
-            if (buf_scores_) clReleaseMemObject(buf_scores_);
-            buf_scores_ = s_scores_shared;
-            clRetainMemObject(buf_scores_);
-        }
-    }
-
-    bool need_seq_q = seq_q > buf_seq_q_capacity_ || !buf_q_;
-    if (!need_seq_q) return true;
-
-    if (need_seq_q) {
-        if (buf_q_) { clReleaseMemObject(buf_q_); buf_q_ = nullptr; }
-        if (buf_k_) { clReleaseMemObject(buf_k_); buf_k_ = nullptr; }
-        if (buf_v_) { clReleaseMemObject(buf_v_); buf_v_ = nullptr; }
-        if (buf_q_norm_tmp_) { clReleaseMemObject(buf_q_norm_tmp_); buf_q_norm_tmp_ = nullptr; }
-        if (buf_k_norm_tmp_) { clReleaseMemObject(buf_k_norm_tmp_); buf_k_norm_tmp_ = nullptr; }
-        if (buf_attn_out_) { clReleaseMemObject(buf_attn_out_); buf_attn_out_ = nullptr; }
-        if (buf_proj_) { clReleaseMemObject(buf_proj_); buf_proj_ = nullptr; }
-        const size_t s = (size_t)seq_q;
-        buf_q_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, s * Q_DIM * sizeof(nnopt_storage_t), nullptr, &err);
-        if (err != CL_SUCCESS) return false;
-        buf_k_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, s * KV_DIM * sizeof(nnopt_storage_t), nullptr, &err);
-        if (err != CL_SUCCESS) return false;
-        buf_v_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, s * KV_DIM * sizeof(nnopt_storage_t), nullptr, &err);
-        if (err != CL_SUCCESS) return false;
-        buf_q_norm_tmp_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, s * Q_DIM * sizeof(nnopt_storage_t), nullptr, &err);
-        if (err != CL_SUCCESS) return false;
-        buf_k_norm_tmp_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, s * KV_DIM * sizeof(nnopt_storage_t), nullptr, &err);
-        if (err != CL_SUCCESS) return false;
-        buf_attn_out_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, s * Q_DIM * sizeof(nnopt_storage_t), nullptr, &err);
-        if (err != CL_SUCCESS) return false;
-        buf_proj_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, s * H * sizeof(nnopt_storage_t), nullptr, &err);
-        if (err != CL_SUCCESS) return false;
-        buf_seq_q_capacity_ = seq_q;
-    }
-    return true;
+    // Scores [QH, seq_q, seq_k], sized by the element count actually needed. Grown with 2x seq_k
+    // headroom so decode does not reallocate every token; an existing buffer that fits is kept.
+    const size_t need = std::max<size_t>((size_t)seq_q * seq_k, 64) * QH;
+    static size_t s_scores_elems = 0;
+    if (need > s_scores_elems) s_scores_elems = std::max<size_t>(need, (size_t)QH * seq_k * 2);
+    const size_t s = SharedScratch::rows(seq_q);
+    return get(&buf_scores_,   "attn.scores", s_scores_elems) &&
+           get(&buf_q_,        "attn.q",      s * QH * D) &&
+           get(&buf_k_,        "attn.k",      s * KVH * D) &&
+           get(&buf_v_,        "attn.v",      s * KVH * D) &&
+           get(&buf_attn_out_, "attn.out",    s * QH * D) &&
+           get(&buf_proj_,     "attn.proj",   s * H);
 }
 
 static inline bool _set_arg_checked(cl_kernel k, cl_uint idx, size_t sz, const void* val, const char* what) {
@@ -154,6 +110,18 @@ bool Attention::ensure_rope_tables(cl_command_queue queue, int seq_len) {
     (void)queue;
     if (seq_len <= 0) return false;
     if (cos_ && sin_ && rope_seq_len_ >= seq_len) return true;
+
+    // The tables depend only on the position count, so all layers share one pair (each layer holds
+    // its own reference) instead of computing and storing six identical copies.
+    static cl_mem s_cos = nullptr, s_sin = nullptr;
+    static int s_len = 0;
+    if (s_cos && s_len >= seq_len) {
+        if (cos_) clReleaseMemObject(cos_);
+        if (sin_) clReleaseMemObject(sin_);
+        cos_ = s_cos; sin_ = s_sin; rope_seq_len_ = s_len;
+        clRetainMemObject(cos_); clRetainMemObject(sin_);
+        return true;
+    }
 
     if (cos_) { clReleaseMemObject(cos_); cos_ = nullptr; }
     if (sin_) { clReleaseMemObject(sin_); sin_ = nullptr; }
@@ -208,6 +176,9 @@ bool Attention::ensure_rope_tables(cl_command_queue queue, int seq_len) {
     }
 
     rope_seq_len_ = seq_len;
+    if (s_cos) { clReleaseMemObject(s_cos); clReleaseMemObject(s_sin); }
+    s_cos = cos_; s_sin = sin_; s_len = seq_len;
+    clRetainMemObject(s_cos); clRetainMemObject(s_sin);
     return true;
 }
 
@@ -226,7 +197,7 @@ bool Attention::initialize() {
         if (!rope_program_) { NNOPT_ERROR("Failed to build rope.cl"); return false; }
 
         cl_int err = CL_SUCCESS;
-        rope_kernel_ = clCreateKernel(rope_program_, "rope_apply_qk", &err);
+        rope_kernel_ = cl_ctx_.shared_kernel(rope_program_, "rope_apply_qk", &err);
         if (err != CL_SUCCESS || !rope_kernel_) {
             NNOPT_ERROR_FMT("clCreateKernel rope_apply_qk failed: %d", err);
             return false;
@@ -244,29 +215,29 @@ bool Attention::initialize() {
     if (!attn_program_) { NNOPT_ERROR("Failed to build attention.cl"); return false; }
 
     cl_int err = CL_SUCCESS;
-    scores_kernel_ = clCreateKernel(attn_program_, "gqa_attn_scores", &err);
+    scores_kernel_ = cl_ctx_.shared_kernel(attn_program_, "gqa_attn_scores", &err);
     if (err != CL_SUCCESS || !scores_kernel_) {
         NNOPT_ERROR_FMT("clCreateKernel gqa_attn_scores failed: %d", err);
         return false;
     }
-    softmax_kernel_ = clCreateKernel(attn_program_, "gqa_softmax", &err);
+    softmax_kernel_ = cl_ctx_.shared_kernel(attn_program_, "gqa_softmax", &err);
     if (err != CL_SUCCESS || !softmax_kernel_) {
         NNOPT_ERROR_FMT("clCreateKernel gqa_softmax failed: %d", err);
         return false;
     }
 #ifdef NNOPT_USE_FP16
     // Optional decode kernels (absent in older kernel files: stay null and unused).
-    softmax_dec_kernel_ = clCreateKernel(attn_program_, "gqa_softmax_decode", &err);
+    softmax_dec_kernel_ = cl_ctx_.shared_kernel(attn_program_, "gqa_softmax_decode", &err);
     if (err != CL_SUCCESS) softmax_dec_kernel_ = nullptr;
-    out_dec_kernel_ = clCreateKernel(attn_program_, "gqa_attn_out_decode", &err);
+    out_dec_kernel_ = cl_ctx_.shared_kernel(attn_program_, "gqa_attn_out_decode", &err);
     if (err != CL_SUCCESS) out_dec_kernel_ = nullptr;
 #endif
-    out_kernel_ = clCreateKernel(attn_program_, "gqa_attn_out", &err);
+    out_kernel_ = cl_ctx_.shared_kernel(attn_program_, "gqa_attn_out", &err);
     if (err != CL_SUCCESS || !out_kernel_) {
         NNOPT_ERROR_FMT("clCreateKernel gqa_attn_out failed: %d", err);
         return false;
     }
-    kv_write_kernel_ = clCreateKernel(attn_program_, "kv_write", &err);
+    kv_write_kernel_ = cl_ctx_.shared_kernel(attn_program_, "kv_write", &err);
     if (err != CL_SUCCESS || !kv_write_kernel_) {
         NNOPT_ERROR_FMT("clCreateKernel kv_write failed: %d", err);
         return false;
@@ -284,7 +255,7 @@ bool Attention::initialize() {
 #endif
     );
     if (!rmsnorm_program_) { NNOPT_ERROR("Attention: failed to build rmsnorm.cl"); return false; }
-    rmsnorm_kernel_ = clCreateKernel(rmsnorm_program_, "rmsnorm_forward", &err);
+    rmsnorm_kernel_ = cl_ctx_.shared_kernel(rmsnorm_program_, "rmsnorm_forward", &err);
     if (err != CL_SUCCESS || !rmsnorm_kernel_) {
         NNOPT_ERROR_FMT("clCreateKernel rmsnorm_forward failed: %d", err);
         return false;
@@ -386,9 +357,7 @@ cl_mem Attention::forward(cl_command_queue queue,
         // load for write) before storing — and each thread strides over
         // disjoint columns (lid + k*WG_SIZE), so no work-item ever reads a
         // column another work-item has already written. Safe in-place ⇒ kills
-        // the per-call clEnqueueCopyBuffer (non-recordable). buf_q_norm_tmp_
-        // / buf_k_norm_tmp_ are now unused on this path; kept allocated for
-        // any future code that needs an out-of-place workspace.
+        // the per-call clEnqueueCopyBuffer (non-recordable).
         auto apply_qk_norm = [&](cl_mem buf, int rows, int cols, cl_mem w, const char* tag) -> bool {
             const float eps = MODEL_CONFIG::NORM_EPS;
             cl_int e = CL_SUCCESS;

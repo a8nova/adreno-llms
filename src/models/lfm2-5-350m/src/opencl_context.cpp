@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdint>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <dlfcn.h>
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
@@ -64,11 +65,36 @@ bool read_file(const std::string& path, std::vector<unsigned char>* out) {
     return f.good() || f.eof();
 }
 
+// Written to a temporary name and renamed, so a process killed mid-write never leaves half a binary.
 bool write_file(const std::string& path, const unsigned char* data, size_t len) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) return false;
-    f.write(reinterpret_cast<const char*>(data), (std::streamsize)len);
-    return f.good();
+    const std::string tmp = path + ".tmp";
+    bool ok = false;
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return false;
+        f.write(reinterpret_cast<const char*>(data), (std::streamsize)len);
+        f.close();
+        ok = f.good();
+    }
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) { unlink(tmp.c_str()); return false; }
+    return true;
+}
+
+// Program from a cached binary file, nullptr if missing or rejected by the driver.
+cl_program load_binary(cl_context ctx, cl_device_id dev, const std::string& path,
+                       const std::string& options) {
+    std::vector<unsigned char> bin;
+    if (!read_file(path, &bin) || bin.empty()) return nullptr;
+    const unsigned char* bin_ptr = bin.data();
+    size_t bin_len = bin.size();
+    cl_int bin_status = CL_SUCCESS, err = CL_SUCCESS;
+    cl_program prog = clCreateProgramWithBinary(ctx, 1, &dev, &bin_len, &bin_ptr, &bin_status, &err);
+    if (err == CL_SUCCESS && bin_status == CL_SUCCESS && prog &&
+        clBuildProgram(prog, 1, &dev, options.c_str(), nullptr, nullptr) == CL_SUCCESS) {
+        return prog;
+    }
+    if (prog) clReleaseProgram(prog);
+    return nullptr;
 }
 
 // Core: try cache → load binary; otherwise compile from source and cache.
@@ -97,23 +123,8 @@ cl_program build_cached_core(cl_context ctx, cl_device_id dev,
     cl_int err = CL_SUCCESS;
 
     if (cache_dir_ok) {
-        std::vector<unsigned char> bin;
-        if (read_file(bin_path, &bin) && !bin.empty()) {
-            const unsigned char* bin_ptr = bin.data();
-            size_t bin_len = bin.size();
-            cl_int bin_status = CL_SUCCESS;
-            cl_program prog = clCreateProgramWithBinary(
-                ctx, 1, &dev, &bin_len, &bin_ptr, &bin_status, &err);
-            if (err == CL_SUCCESS && bin_status == CL_SUCCESS && prog) {
-                err = clBuildProgram(prog, 1, &dev, options.c_str(),
-                                     nullptr, nullptr);
-                if (err == CL_SUCCESS) {
-                    return prog;
-                }
-                clReleaseProgram(prog);
-            } else if (prog) {
-                clReleaseProgram(prog);
-            }
+        if (cl_program prog = load_binary(ctx, dev, bin_path, options)) {
+            return prog;
         }
     }
 
@@ -164,6 +175,8 @@ cl_program build_cached_core(cl_context ctx, cl_device_id dev,
 OpenCLContext::OpenCLContext() {}
 
 OpenCLContext::~OpenCLContext() {
+    for (auto& kv : shared_kernels_) if (kv.second) clReleaseKernel(kv.second);
+    for (auto& kv : file_programs_) if (kv.second) clReleaseProgram(kv.second);
     if (queue_) clReleaseCommandQueue(queue_);
     if (context_) clReleaseContext(context_);
 }
@@ -454,6 +467,23 @@ cl_program OpenCLContext::build_program(const std::string& source, const std::st
     return build_cached_core(context_, device_, source, make_effective_options(options));
 }
 
+cl_kernel OpenCLContext::shared_kernel(cl_program program, const char* name, cl_int* err) {
+    static const bool share = [] {
+        const char* rec = std::getenv("NNOPT_RECORD");
+        const char* off = std::getenv("NNOPT_SHARE_KERNELS");
+        return !(rec && rec[0] == '1') && !(off && off[0] == '0');
+    }();
+    if (!share) return clCreateKernel(program, name, err);
+    cl_kernel& k = shared_kernels_[{program, name}];
+    *err = CL_SUCCESS;
+    if (!k) {
+        k = clCreateKernel(program, name, err);
+        if (*err != CL_SUCCESS) k = nullptr;
+    }
+    if (k) clRetainKernel(k);
+    return k;
+}
+
 cl_program OpenCLContext::build_cached_program_from_queue(
     cl_command_queue queue, const std::string& source, const std::string& options) {
     cl_context  ctx = nullptr;
@@ -466,6 +496,11 @@ cl_program OpenCLContext::build_cached_program_from_queue(
 }
 
 cl_program OpenCLContext::build_program_from_file(const std::string& path, const std::string& options) {
+    const std::string key = path + "|" + options;
+    if (auto it = file_programs_.find(key); it != file_programs_.end()) {
+        clRetainProgram(it->second);
+        return it->second;
+    }
     std::ifstream file(path);
     if (!file.is_open()) {
         NNOPT_ERROR_FMT("Failed to open kernel file: %s", path.c_str());
@@ -522,7 +557,10 @@ cl_program OpenCLContext::build_program_from_file(const std::string& path, const
     cl_program prog = build_program(src, options);
     if (!prog) {
         NNOPT_ERROR_FMT("OpenCL kernel compilation FAILED for: %s (file opened OK, but clBuildProgram returned error)", path.c_str());
+        return nullptr;
     }
+    file_programs_[key] = prog;
+    clRetainProgram(prog);
     return prog;
 }
 
