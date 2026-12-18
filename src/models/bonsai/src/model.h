@@ -98,6 +98,16 @@ class DeviceModel {
     // is byte-identical to v4's, so KV contents keep the token-exact gate.
     void prefill(const int* tokens, int M, int pos0);
 
+    // Read a prompt: tokens [0, n) at positions pos0.. , in the biggest passes this GPU has.
+    // Returns how many it took (at least 1); stop between calls to react to the user.
+    int read_prompt(const int* tokens, int n, int pos0);
+
+    // Wait until everything enqueued so far has run on the GPU.
+    void drain() {
+        clFinish(ocl_.queue());
+        if (prompt_ev_) { clReleaseEvent(prompt_ev_); prompt_ev_ = nullptr; }
+    }
+
     int read_token();   // blocking read of the latest argmax result
 
     void print_topk();
@@ -111,9 +121,23 @@ class DeviceModel {
         const uint8_t* down_host = nullptr; // ffn_down original Q1 (hybrid CPU rows)
     };
 
+    // ---- Arm Mali forward pass (src/layers/mali.cpp) ----
+    bool mali_init(const std::string& kdir);   // false: not a Mali, or its kernels do not build
+    void mali_scratch();
+    bool mali_check();
+    void mali_grow_kv(int need);
+    void mali_forward(const int* tokens, int M, int pos0, bool want_logits);
+    bool mali_fwd_ = false;
+    int mali_mb_ = 8, kv_rows_ = 0, flush_every_ = 0;
+    cl_kernel km_gather_ = nullptr, km_rms_ = nullptr, km_qk_ = nullptr, km_scores_ = nullptr,
+              km_out_ = nullptr, km_swiglu_ = nullptr, km_argmax_ = nullptr;
+    cl_mem mx_ = nullptr, mh_ = nullptr, mqkv_ = nullptr, mgu_ = nullptr, mscores_ = nullptr,
+           mn_ = nullptr, mtok_ = nullptr;
+
     // {pos, pos + 1} for every position, alive as long as the model. The counter write is
     // non-blocking, so its source must still hold the same values when the GPU gets to it.
     std::vector<int> ctr_;
+    cl_event prompt_ev_ = nullptr;   // end of the previous read_prompt pass
 
     void build_programs(const std::string& kdir);
     cl_mem make_bits_image(cl_mem buf, size_t texels);

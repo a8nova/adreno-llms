@@ -98,6 +98,7 @@ set(LAYER_SOURCES
     src/layers/embedding.cpp
     src/layers/layer_norm.cpp
     src/layers/mlp.cpp
+    src/layers/mali.cpp
 )
 
 # Source files (test_q1.cpp is a standalone unit test — NOT in the build).

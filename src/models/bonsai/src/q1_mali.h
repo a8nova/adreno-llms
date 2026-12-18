@@ -28,6 +28,7 @@ class Q1Mali {
     bool init(cl_context ctx, cl_device_id dev, cl_command_queue q, const std::string& kernel_dir,
               bool fp16_storage, int max_k, int max_m);
     bool active() const { return on_; }
+    void set_check(bool on) { check_ = on; }   // off when the caller has already checked the shapes
     void force_geom(const Geom& g) { forced_ = g; forced_geom_ = g.rpl > 0; }   // benchmark sweeps
 
     // x is [M][K]. Quantization itself runs lazily in the next gemv().
