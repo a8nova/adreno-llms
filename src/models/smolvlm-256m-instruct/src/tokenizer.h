@@ -27,6 +27,11 @@ public:
     std::vector<int32_t> build_vlm_prompt(bool image_present,
                                          const std::string& user_text) const;
 
+    // The same prompt for a whole conversation. role: 'U' user, 'A' assistant.
+    // image_turn >= 0: the photo belongs to that (user) turn.
+    struct ChatTurn { char role; std::string text; };
+    std::vector<int32_t> build_vlm_chat(const std::vector<ChatTurn>& turns, int image_turn) const;
+
     // Chat-template tokens for a follow-up user turn that continues an existing
     // conversation. Leading "\n" separates from the prior turn's <end_of_utterance>.
     // No image-placeholder block — image features only live in the very first turn's

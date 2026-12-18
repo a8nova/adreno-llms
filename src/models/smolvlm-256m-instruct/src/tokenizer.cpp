@@ -428,6 +428,13 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
 //   <|im_start|> "User: " <user_text> <end_of_utterance> "\n" <|im_start|> "Assistant:"
 std::vector<int32_t> Tokenizer::build_vlm_prompt(bool image_present,
                                                  const std::string& user_text) const {
+    return build_vlm_chat({{'U', user_text}}, image_present ? 0 : -1);
+}
+
+// Later turns follow as "User: ..."/"Assistant: ..." lines, each closed by
+// <end_of_utterance> "\n"; <|im_start|> appears once, at the very start.
+std::vector<int32_t> Tokenizer::build_vlm_chat(const std::vector<ChatTurn>& turns,
+                                               int image_turn) const {
     constexpr int32_t IM_START = 1;
     constexpr int32_t END_OF_UTTERANCE = 49279;
     constexpr int32_t FAKE_TOKEN_AROUND_IMAGE = 49189;
@@ -440,8 +447,6 @@ std::vector<int32_t> Tokenizer::build_vlm_prompt(bool image_present,
     const int NUM_IMAGE_PLACEHOLDERS = MODEL_CONFIG::runtime_num_image_placeholders();
 
     std::vector<int32_t> out;
-    out.reserve(128 + user_text.size());
-
     out.push_back(IM_START);
 
     auto append_encoded = [&](const std::string& s) {
@@ -449,24 +454,31 @@ std::vector<int32_t> Tokenizer::build_vlm_prompt(bool image_present,
         out.insert(out.end(), enc.begin(), enc.end());
     };
 
-    // Role+colon: ':' (no trailing space) for image, ': ' otherwise per chat template.
-    if (image_present) {
-        append_encoded("User:");
-        out.push_back(FAKE_TOKEN_AROUND_IMAGE);
-        out.push_back(GLOBAL_IMG);
-        for (int i = 0; i < NUM_IMAGE_PLACEHOLDERS; ++i) out.push_back(IMAGE_TOKEN);
-        out.push_back(FAKE_TOKEN_AROUND_IMAGE);
-    } else {
-        append_encoded("User: ");
+    for (size_t t = 0; t < turns.size(); ++t) {
+        const std::string& text = turns[t].text;
+        if (turns[t].role == 'A') {
+            append_encoded("Assistant:");
+            // The model's own replies start with a space; a host may have trimmed it.
+            append_encoded(!text.empty() && text[0] == ' ' ? text : " " + text);
+        } else if ((int)t == image_turn) {
+            // Role+colon: ':' (no trailing space) for image, ': ' otherwise per chat template.
+            append_encoded("User:");
+            out.push_back(FAKE_TOKEN_AROUND_IMAGE);
+            out.push_back(GLOBAL_IMG);
+            for (int i = 0; i < NUM_IMAGE_PLACEHOLDERS; ++i) out.push_back(IMAGE_TOKEN);
+            out.push_back(FAKE_TOKEN_AROUND_IMAGE);
+            append_encoded(text);
+        } else {
+            append_encoded("User: ");
+            append_encoded(text);
+        }
+        out.push_back(END_OF_UTTERANCE);
+        // HF chat template emits just a newline (token 198 = "Ċ") before
+        // "Assistant:", NOT <|im_start|>. Earlier we pushed IM_START here which
+        // gave the model a wrong-shaped prompt → hallucinated webpage replies.
+        append_encoded("\n");
     }
-    append_encoded(user_text);
-    out.push_back(END_OF_UTTERANCE);
-    // HF chat template emits just a newline (token 198 = "Ċ") before
-    // "Assistant:", NOT <|im_start|>. Earlier we pushed IM_START here which
-    // gave the model a wrong-shaped prompt → hallucinated webpage replies.
-    append_encoded("\n");
     append_encoded("Assistant:");
-
     return out;
 }
 
