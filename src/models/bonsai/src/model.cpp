@@ -377,9 +377,9 @@ cl_mem DeviceModel::scratch(size_t n, const char* what) {
 // K-MAJOR TRANSPOSE at upload: bits_t[u][row], scales_t[u][row] — adjacent GEMV lanes (rows) read
 // adjacent words: coalesced. Several tensors that share K are stacked along the row dimension.
 // The work is memory traffic, so rows are handled in blocks (each block writes short runs instead
-// of one unit per stride) and the blocks are spread over a few threads.
+// of one unit per stride) and the blocks are spread over up to max_threads threads.
 static void split_units(const std::vector<const Tensor*>& ts, size_t U, size_t Ntot,
-                        uint8_t* bits, uint8_t* scales) {
+                        uint8_t* bits, uint8_t* scales, int max_threads) {
     constexpr size_t BLK = 64;
     struct Job { const uint8_t* src; size_t base, r0, r1; };
     std::vector<Job> jobs;
@@ -403,7 +403,7 @@ static void split_units(const std::vector<const Tensor*>& ts, size_t U, size_t N
             }
         }
     };
-    const int nt = std::max(1, std::min({4, (int)std::thread::hardware_concurrency(), (int)(jobs.size() / 4)}));
+    const int nt = std::max(1, std::min({max_threads, (int)std::thread::hardware_concurrency(), (int)(jobs.size() / 4)}));
     std::vector<std::thread> th;
     for (int i = 1; i < nt; ++i) th.emplace_back(work);
     work();
@@ -432,7 +432,7 @@ DeviceModel::QW DeviceModel::upload_q1_fused(const std::vector<std::string>& nam
         void* ps = clEnqueueMapBuffer(q, w.scales, CL_TRUE, CL_MAP_WRITE_INVALIDATE_REGION, 0, ns, 0, nullptr, nullptr, &e4);
         CLCHECK(e3, "map bits");
         CLCHECK(e4, "map scales");
-        split_units(ts, U, Ntot, (uint8_t*)pb, (uint8_t*)ps);
+        split_units(ts, U, Ntot, (uint8_t*)pb, (uint8_t*)ps, 4);
         CLCHECK(clEnqueueUnmapMemObject(q, w.bits, pb, 0, nullptr, nullptr), "unmap bits");
         CLCHECK(clEnqueueUnmapMemObject(q, w.scales, ps, 0, nullptr, nullptr), "unmap scales");
         // The file's pages are no longer needed; on a 4 GB phone they are the difference between
@@ -440,7 +440,9 @@ DeviceModel::QW DeviceModel::upload_q1_fused(const std::vector<std::string>& nam
         for (const Tensor* t : ts) nnb_.forget(*t);
     } else {
         std::vector<uint8_t> bits(nb), scales(ns);
-        split_units(ts, U, Ntot, bits.data(), scales.data());
+        // One thread reads the file front to back: four made a Galaxy S23 start 0.25 s later when the
+        // file was not in the page cache, and were no faster when it was.
+        split_units(ts, U, Ntot, bits.data(), scales.data(), 1);
         w.bits = upload(bits.data(), nb, (names[0] + ".bits").c_str());
         w.scales = upload(scales.data(), ns, (names[0] + ".scales").c_str());
     }
