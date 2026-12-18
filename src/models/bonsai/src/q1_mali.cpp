@@ -127,10 +127,11 @@ bool Q1Mali::launch_one(cl_mem bits, cl_mem scales, cl_mem out, int N, int K, in
     return ok && clEnqueueNDRangeKernel(q_, k, 1, nullptr, &gws, &lws, 0, nullptr, on_launch ? on_launch(k) : nullptr) == CL_SUCCESS;
 }
 
-// M tokens as launches of 4, 2 and 1 (more tokens per launch spills registers and is slower).
+// M tokens as launches of 4, 2 and 1: 8 spill registers. 2 at a time lost to 1 on Mali-G57 MC2
+// (49 ms against 42 ms of GPU time per token) and won on Mali-G715. The bit-plane kernels have no batched form.
 bool Q1Mali::launch(cl_mem bits, cl_mem scales, cl_mem out, int N, int K, int Ntot, int row_off, int out_off, int M) {
     for (int m = 0; m < M;) {
-        const int mb = pop_ ? 1 : M - m >= 4 ? 4 : M - m >= 2 ? 2 : 1;
+        const int mb = pop_ ? 1 : M - m >= 4 ? 4 : big_ && M - m >= 2 ? 2 : 1;
         if (!launch_one(bits, scales, out, N, K, Ntot, row_off, out_off, mb, m)) return false;
         m += mb;
     }
@@ -180,7 +181,7 @@ bool Q1Mali::gemv(cl_mem bits, cl_mem scales, cl_mem out, int N, int K, int Ntot
     const bool finite = ((eb >> 52) & 0x7FF) != 0x7FF;
     if (!finite || e > (ab_ < 12 ? 5e-2 : 5e-3)) return off("mismatch", finite ? e : -1);
     state_[key] = 1;
-    const Geom g = geom(N, K, pop_ ? 1 : M >= 4 ? 4 : M);
+    const Geom g = geom(N, K, pop_ ? 1 : M >= 4 ? 4 : big_ ? std::min(M, 2) : 1);
     fprintf(stderr, "[q1mali] N=%d K=%d M=%d checked against the old kernel: rel-rms %.2e (rows/lane %d, wg %d, words/turn %d)\n",
             N, K, M, e, g.rpl, g.wg, g.wpt);
     return true;
