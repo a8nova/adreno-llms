@@ -104,6 +104,7 @@ class DeviceModel {
 
     // Wait until everything enqueued so far has run on the GPU.
     void drain() {
+        if (!is_mali_) return;
         clFinish(ocl_.queue());
         if (prompt_ev_) { clReleaseEvent(prompt_ev_); prompt_ev_ = nullptr; }
     }
@@ -127,7 +128,8 @@ class DeviceModel {
     bool mali_check();
     void mali_grow_kv(int need);
     void mali_forward(const int* tokens, int M, int pos0, bool want_logits);
-    bool mali_fwd_ = false;
+    bool is_mali_ = false;    // the GPU is a Mali
+    bool mali_fwd_ = false;   // and the Mali forward pass is on
     int mali_mb_ = 8, kv_rows_ = 0, flush_every_ = 0;
     cl_kernel km_gather_ = nullptr, km_rms_ = nullptr, km_qk_ = nullptr, km_scores_ = nullptr,
               km_out_ = nullptr, km_swiglu_ = nullptr, km_argmax_ = nullptr;

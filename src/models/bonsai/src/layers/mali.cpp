@@ -13,7 +13,8 @@ static const char* env_or(const char* name, const char* dflt) {
 bool DeviceModel::mali_init(const std::string& kdir) {
     char name[256] = {0};
     clGetDeviceInfo(ocl_.device(), CL_DEVICE_NAME, sizeof(name), name, nullptr);
-    const bool want = atoi(env_or("BONSAI_MALI", strstr(name, "Mali") ? "1" : "0")) != 0;
+    is_mali_ = strstr(name, "Mali") != nullptr;
+    const bool want = atoi(env_or("BONSAI_MALI", is_mali_ ? "1" : "0")) != 0;
     if (!want || ES != 4 || m_.head_dim != 128 || m_.heads % m_.kv_heads != 0) return false;
     if (getenv("BONSAI_MALI_FWD") && !atoi(getenv("BONSAI_MALI_FWD"))) return false;   // A/B: generic path
     mali_mb_ = std::max(1, std::min(32, atoi(env_or("BONSAI_MALI_MB", "8"))));
