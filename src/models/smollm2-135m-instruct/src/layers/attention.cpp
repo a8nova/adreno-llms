@@ -634,11 +634,15 @@ cl_mem Attention::forward(cl_command_queue queue,
 // Replaces 3 CLBlast QKV GEMMs + rope + KV copy + CLBlast o_proj + element_add
 // with 5 custom GEMV kernel dispatches. Updates residual in-place.
 bool Attention::enable_fused_input_norm(cl_mem gamma) {
-    if (quantized_ || !gamma || !team_gemv::Ctx::get(cl_ctx_).fuse_norm() ||
-        nnopt_textures_allowed(cl_ctx_.device()))   // image paths would see un-normed x
-        return false;
+    if (quantized_ || !gamma) return false;
     fused_norm_gamma_ = gamma;
-    return true;
+    return fuses_input_norm();
+}
+
+// Only the team path applies the RMSNorm itself; the image kernels expect a
+// normed x.
+bool Attention::fuses_input_norm() const {
+    return fused_norm_gamma_ && team_gemv::Ctx::get(cl_ctx_).fuse_norm();
 }
 
 bool Attention::forward_decode_into_residual(cl_command_queue queue,
@@ -691,7 +695,7 @@ bool Attention::forward_decode_into_residual(cl_command_queue queue,
         if (!_set_arg_checked(kk, 3, sizeof(cl_mem), &v,            "v_out"))     return false;
         err = nnopt_prof::enqueue(queue, kk, 1, nullptr, &gws_k, &lws, 0, nullptr, nullptr);
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("gemv_int8(V) failed: %d", err); return false; }
-    } else if (qkv_img_ready_ && gemv_k576_no4_img_) {
+    } else if (qkv_img_ready_ && gemv_k576_no4_img_ && !team_gemv::Ctx::get(cl_ctx_).enabled()) {
         const size_t WG = 64;
         size_t lws = WG;
         // Q
@@ -719,7 +723,7 @@ bool Attention::forward_decode_into_residual(cl_command_queue queue,
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("gemv_m1_k576_no4_img(V) failed: %d", err); return false; }
     } else if (!quantized_ && team_gemv::Ctx::get(cl_ctx_).enabled()) {
         if (!team_gemv::Ctx::get(cl_ctx_).qkv(queue, x, wq_, wk_, wv_, q, k, v, Q_DIM, KV_DIM, H,
-                                              nullptr, fused_norm_gamma_,
+                                              nullptr, fuses_input_norm() ? fused_norm_gamma_ : nullptr,
                                               (float)MODEL_CONFIG::RMS_NORM_EPS))
             return false;
     } else {
@@ -890,7 +894,7 @@ bool Attention::forward_decode_into_residual(cl_command_queue queue,
         size_t lws = WG;
         err = nnopt_prof::enqueue(queue, ok, 1, nullptr, &gws, &lws, 0, nullptr, nullptr);
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("oproj_int8 failed: %d", err); return false; }
-    } else if (oproj_img_ready_ && fused_oproj_no4_img_) {
+    } else if (oproj_img_ready_ && fused_oproj_no4_img_ && !team_gemv::Ctx::get(cl_ctx_).enabled()) {
         if (!_set_arg_checked(fused_oproj_no4_img_, 0, sizeof(cl_mem), &attn_out, "attn_out")) return false;
         if (!_set_arg_checked(fused_oproj_no4_img_, 1, sizeof(cl_mem), &wo_img_,  "Wo_img"))   return false;
         if (!_set_arg_checked(fused_oproj_no4_img_, 2, sizeof(cl_mem), &residual, "residual")) return false;

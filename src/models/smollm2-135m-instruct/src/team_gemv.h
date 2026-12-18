@@ -2,7 +2,8 @@
 //
 // On by default exactly where texture_policy.h denies textures (PowerVR Rogue),
 // i.e. where the decode would otherwise fall to the block_fused.cl buffer
-// kernels, which stream ~0.3 GB/s there. Elsewhere nothing changes.
+// kernels, which stream ~0.3 GB/s there. On Mali the paths are timed on the
+// phone and the fastest is used (decode_choice.h). Adreno is unchanged.
 //
 //   NNOPT_TEAM_GEMV=1   force on (exercise the path on Adreno)
 //   NNOPT_TEAM_GEMV=0   force off
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "opencl_context.h"
+#include "decode_choice.h"
 #include "prof.h"
 #include "texture_policy.h"
 
@@ -54,6 +56,13 @@ class Ctx {
   public:
     static Ctx& get(OpenCLContext& cl) { static Ctx c(cl); return c; }
 
+    // Mali: path 0 = the image kernels, path 1 = these team kernels.
+    static const int kPaths = 2;
+    void set_path(int p) { enabled_ = p == 1; }
+    void choose(const decode_choice::Choice& c) { choice_ = c; chosen_ = true; }
+    // Call before a step that ends at position pos. All paths share the KV cache.
+    void select(int pos) { if (chosen_) set_path(choice_.at(pos)); }
+    bool needs_choice() const { return candidate_; }
     bool enabled() const { return enabled_; }
     // Fold each decoder layer's input/post-attention RMSNorm into the QKV and
     // gate_up GEMVs (one launch fewer per norm). NNOPT_TEAM_FUSE_NORM=0 disables.
@@ -311,10 +320,19 @@ class Ctx {
     explicit Ctx(OpenCLContext& cl) : cl_(cl) {
 #ifdef NNOPT_USE_FP16
         const char* e = std::getenv("NNOPT_TEAM_GEMV");
+        const char* q = std::getenv("NNOPT_QUANT");
         if (e && e[0] == '1') enabled_ = true;
         else if (e && e[0] == '0') enabled_ = false;
-        else enabled_ = !nnopt_textures_allowed(cl.device());
+        else if (!nnopt_textures_allowed(cl.device())) enabled_ = true;
+        else candidate_ = nnopt_is_mali(cl.device()) && !(q && std::string(q) == "int8");
 #endif
+        if (nnopt_is_mali(cl.device())) {
+            // Sweeps on Mali-G57 MC2 (Galaxy A16) and Mali-G52 MC2 (Galaxy A06):
+            // within 10 % of the best geometry for nearly every shape on both.
+            geo(QKV) = geo(OPROJ) = geo(GATEUP) = {64, 8, 2, 1};
+            geo(DOWN) = {64, 16, 2, 1};
+            geo(LMHEAD) = {64, 8, 2, 1, 0, 2};
+        }
         if (const char* m = std::getenv("NNOPT_TEAM_MODE"))   // test hook: one LOADMODE everywhere
             for (int s = 0; s < NUM_SHAPES; ++s) geo((Shape)s).mode = std::atoi(m);
         if (const char* xl = std::getenv("NNOPT_TEAM_XL"))     // test hook: stage x in __local
@@ -337,6 +355,8 @@ class Ctx {
 
     OpenCLContext& cl_;
     bool enabled_ = false;
+    bool candidate_ = false, chosen_ = false;
+    decode_choice::Choice choice_;
     bool decode_tried_ = false;
     cl_program decode_prog_ = nullptr;
     cl_kernel attn_rope_ = nullptr, attn_tree_ = nullptr, embed_ = nullptr, split_ = nullptr, merge_ = nullptr;

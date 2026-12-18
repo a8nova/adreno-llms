@@ -52,7 +52,7 @@ public:
     // PowerVR). Returns true if enabled; forward_decode_into_residual then
     // takes the RAW residual stream as x and the caller skips the norm.
     bool enable_fused_input_norm(cl_mem gamma);
-    bool fuses_input_norm() const { return fused_norm_gamma_ != nullptr; }
+    bool fuses_input_norm() const;
 
     // Kernel-handle accessors for the recordable-queue path: Model::initialize
     // collects these so it can issue arg updates between replays.
