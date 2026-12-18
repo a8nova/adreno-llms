@@ -383,6 +383,43 @@ bool nnopt_text_kv_cache(OpenCLContext& cl_ctx, int layer_idx, int kv_dim,
   return true;
 }
 
+// Rows [from, to) that the team decode step wrote to the KV buffers but not to the
+// image copies. Copied over the next time the generic path needs them (a
+// follow-up question after a photo is a batched prefill that reads the images).
+static int g_kv_stale_from = 0, g_kv_stale_to = 0;
+
+void nnopt_text_kv_rows_written(int from, int rows) {
+  if (g_kv_stale_to <= g_kv_stale_from || from < g_kv_stale_from) {
+    // Empty range, or the conversation restarted at an earlier position.
+    g_kv_stale_from = from;
+    g_kv_stale_to = from + rows;
+  } else {
+    g_kv_stale_to = from + rows;
+  }
+}
+
+bool nnopt_text_kv_sync_images(OpenCLContext& cl_ctx) {
+  const int from = g_kv_stale_from, rows = g_kv_stale_to - g_kv_stale_from;
+  g_kv_stale_from = g_kv_stale_to = 0;
+  if (rows <= 0) return true;
+  for (LayerKVCache& c : kv_caches()) {
+    for (int which = 0; which < 2; ++which) {
+      cl_mem buf = which ? c.V : c.K, img = which ? c.V_image : c.K_image;
+      if (!buf || !img) continue;
+      const size_t origin[3] = {0, (size_t)from, 0};
+      const size_t region[3] = {(size_t)(c.kv_dim / 4), (size_t)rows, 1};
+      const size_t off = (size_t)from * (size_t)c.kv_dim * sizeof(nnopt_storage_t);
+      const cl_int e = clEnqueueCopyBufferToImage(cl_ctx.queue(), buf, img, off, origin, region,
+                                                  0, nullptr, nullptr);
+      if (e != CL_SUCCESS) {
+        NNOPT_ERROR_FMT("KV image sync failed (%d) rows %d+%d", (int)e, from, rows);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 extern "C" cl_mem op_LlamaSdpaAttention(OpenCLContext& cl_ctx,
                                          Weights& weights,
                                          cl_command_queue queue,

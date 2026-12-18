@@ -153,6 +153,11 @@ bool splice_image_tokens(
     int N,
     int D);
 
+// KV image mirrors (llama_sdpa_attention.cpp). The team decode step writes only the
+// KV buffers; the generic path also reads image copies of them.
+void nnopt_text_kv_rows_written(int from, int rows);
+bool nnopt_text_kv_sync_images(OpenCLContext& cl_ctx);
+
 namespace {
 
 static cl_mem upload_input_ids(OpenCLContext& cl_ctx,
@@ -244,8 +249,12 @@ static std::vector<float> team_decode_step(OpenCLContext& cl_ctx, Weights& weigh
         b.ok = true;
     }
     if (start_pos >= b.kv_max) return {};
+    nnopt_text_kv_rows_written(start_pos, 1);
 
-    clEnqueueWriteBuffer(q, b.ids, CL_FALSE, 0, 4, &token, 0, nullptr, nullptr);
+    // Fill, not a non-blocking write: `token` lives on this stack frame, and a
+    // driver may read a write's source any time until the command completes.
+    if (clEnqueueFillBuffer(q, b.ids, &token, 4, 0, 4, 0, nullptr, nullptr) != CL_SUCCESS) return {};
+    const bool mali = nnopt_is_mali(cl_ctx.device());
     {
         cl_kernel ke = tg.embed_kernel();
         const int n = 1;
@@ -278,6 +287,7 @@ static std::vector<float> team_decode_step(OpenCLContext& cl_ctx, Weights& weigh
         if (!tg.gemv_addres(q, b.attn, b.wo[i], b.x, b.x, H, QN)) return {};
         if (!tg.swiglu(q, b.x, b.wg[i], b.wu[i], b.act, I, H, nullptr, b.post_g[i], eps)) return {};
         if (!tg.gemv_addres(q, b.act, b.wd[i], b.x, b.x, H, I)) return {};
+        if (mali && i % 4 == 3) clFlush(q);   // see the decoder loop below
     }
     {   // final RMSNorm as its own 1-WG launch: fusing it into lm_head made each
         // of lm_head's ~1500 work-groups redo it (24.1 vs 19.7 ms on the GE8320)
@@ -480,6 +490,8 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
       // else: text-only path, fall through to decoder layers.
     }
 
+    if (start_pos > 0 && !nnopt_text_kv_sync_images(cl_ctx)) return fail();
+
     // ── Decoder layers (Llama-style) ──
     // Mali starts nothing before a flush, so one decode step used to be built
     // completely on the CPU while the GPU sat idle. Hand it over in pieces.
@@ -681,7 +693,9 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
         // ~13% of the per-token wallclock and the only big weight still
         // routed through CLBlast Hgemm (which is dispatch-bound at M=1).
         bool lm_head_done = false;
-        if (lm_rows == 1) {
+        auto& tg = team_gemv::Ctx::get(queue);
+        if (lm_rows == 1 && tg.enabled()) lm_head_done = tg.gemv(queue, normed_final, W, logits_all, vocab, hidden);
+        if (lm_rows == 1 && !lm_head_done) {
             auto wia = get_or_create_weight_image_array(cl_ctx.context(), queue,
                                                        W, vocab, hidden);
             if (wia.image) {
