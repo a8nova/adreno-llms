@@ -37,6 +37,8 @@ Attention::~Attention() {
     if (scores_kernel_) clReleaseKernel(scores_kernel_);
     if (softmax_kernel_) clReleaseKernel(softmax_kernel_);
     if (out_kernel_) clReleaseKernel(out_kernel_);
+    if (softmax_dec_kernel_) clReleaseKernel(softmax_dec_kernel_);
+    if (out_dec_kernel_) clReleaseKernel(out_dec_kernel_);
     if (kv_write_kernel_) clReleaseKernel(kv_write_kernel_);
     if (attn_program_) clReleaseProgram(attn_program_);
     if (rmsnorm_kernel_) clReleaseKernel(rmsnorm_kernel_);
@@ -238,6 +240,13 @@ bool Attention::initialize() {
         NNOPT_ERROR_FMT("clCreateKernel gqa_softmax failed: %d", err);
         return false;
     }
+#ifdef NNOPT_USE_FP16
+    // Optional decode kernels (absent in older kernel files: stay null and unused).
+    softmax_dec_kernel_ = clCreateKernel(attn_program_, "gqa_softmax_decode", &err);
+    if (err != CL_SUCCESS) softmax_dec_kernel_ = nullptr;
+    out_dec_kernel_ = clCreateKernel(attn_program_, "gqa_attn_out_decode", &err);
+    if (err != CL_SUCCESS) out_dec_kernel_ = nullptr;
+#endif
     out_kernel_ = clCreateKernel(attn_program_, "gqa_attn_out", &err);
     if (err != CL_SUCCESS || !out_kernel_) {
         NNOPT_ERROR_FMT("clCreateKernel gqa_attn_out failed: %d", err);
@@ -505,8 +514,36 @@ cl_mem Attention::forward(cl_command_queue queue,
     // names not in dump_spec.json.
     NNOPT_LAYER_CHECK_FMT("block%d_sub_attn_scores", layer_idx_, queue, scores, (size_t)QH * seq_q * seq_k);
 
+    // Decode on Mali: one work-group per head for softmax and P.V (NNOPT_DECODE_ATTN=0/1
+    // overrides). Never inside a qcom recording: its arg patch list names the general kernels.
+    if (use_decode_attn_ < 0) {
+        const char* e = std::getenv("NNOPT_DECODE_ATTN");
+        use_decode_attn_ = (softmax_dec_kernel_ && out_dec_kernel_ && (D % 4) == 0 && (128 % (D / 4)) == 0 &&
+                            (e ? e[0] == '1' : nnopt_device_is_mali(queue))) ? 1 : 0;
+    }
+    bool dec_attn_done = false;
+    if (use_decode_attn_ == 1 && seq_q == 1 && !std::getenv("NNOPT_RECORD")) {
+        cl_mem attn_out = buf_attn_out_;
+        bool ok = _set_arg_checked(softmax_dec_kernel_, 0, sizeof(cl_mem), &scores, "scores") &&
+                  _set_arg_checked(softmax_dec_kernel_, 1, sizeof(int), &seq_k, "seq_k");
+        size_t gws_d = (size_t)QH * 128, lws_d = 128;
+        ok = ok && clEnqueueNDRangeKernel(queue, softmax_dec_kernel_, 1, nullptr, &gws_d, &lws_d, 0, nullptr,
+                                          KernelProfiler::event_for("attn_softmax_dec")) == CL_SUCCESS;
+        ok = ok && _set_arg_checked(out_dec_kernel_, 0, sizeof(cl_mem), &scores, "scores") &&
+                   _set_arg_checked(out_dec_kernel_, 1, sizeof(cl_mem), &v_cache_, "v_cache") &&
+                   _set_arg_checked(out_dec_kernel_, 2, sizeof(cl_mem), &attn_out, "out") &&
+                   _set_arg_checked(out_dec_kernel_, 3, sizeof(int), &seq_k, "seq_k") &&
+                   _set_arg_checked(out_dec_kernel_, 4, sizeof(int), &QH, "num_q_heads") &&
+                   _set_arg_checked(out_dec_kernel_, 5, sizeof(int), &KVH, "num_kv_heads") &&
+                   _set_arg_checked(out_dec_kernel_, 6, sizeof(int), &D, "head_dim");
+        ok = ok && clEnqueueNDRangeKernel(queue, out_dec_kernel_, 1, nullptr, &gws_d, &lws_d, 0, nullptr,
+                                          KernelProfiler::event_for("attn_out_PV_dec")) == CL_SUCCESS;
+        if (!ok) { NNOPT_ERROR_FMT("decode attention dispatch failed at layer %d", layer_idx_); return fail_scores(); }
+        dec_attn_done = true;
+    }
+
     // gqa_softmax — single launch over all (QH * seq_q) rows.
-    {
+    if (!dec_attn_done) {
         const int total_rows = QH * seq_q;
         if (!_set_arg_checked(softmax_kernel_, 0, sizeof(cl_mem), &scores, "scores")) return fail_scores();
         if (!_set_arg_checked(softmax_kernel_, 1, sizeof(int), &seq_q, "seq_q"))      return fail_scores();
@@ -532,6 +569,7 @@ cl_mem Attention::forward(cl_command_queue queue,
         return nullptr;
     };
 
+    if (!dec_attn_done) {
     if (!_set_arg_checked(out_kernel_, 0, sizeof(cl_mem), &scores, "scores"))    return fail_out();
     if (!_set_arg_checked(out_kernel_, 1, sizeof(cl_mem), &v_cache_, "v_cache")) return fail_out();
     if (!_set_arg_checked(out_kernel_, 2, sizeof(cl_mem), &attn_out, "out"))     return fail_out();
@@ -546,6 +584,7 @@ cl_mem Attention::forward(cl_command_queue queue,
         err = clEnqueueNDRangeKernel(queue, out_kernel_, 3, nullptr, gws_o, nullptr, 0, nullptr, KernelProfiler::event_for("attn_out_PV"));
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("attn_out dispatch failed: %d", err); return fail_out(); }
     }
+    }  // !dec_attn_done
 
     // PREFILL-DUMP: attention output before o_proj — HF Llama binds this to
     // attn_output (the local var that gets reassigned to the projected value

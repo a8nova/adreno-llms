@@ -10,7 +10,9 @@
 
 #include <clblast.h>
 
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <iostream>
 
@@ -294,6 +296,16 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     NNOPT_LAYER_CHECK_FMT("mlp_%d", i, queue, mlp_out, (size_t)seq_len * MODEL_CONFIG::HIDDEN_SIZE);
 
     element_add_inplace(queue, utils_program_, hidden, mlp_out, (size_t)seq_len * MODEL_CONFIG::HIDDEN_SIZE);
+    // NNOPT_FLUSH_EVERY=k: clFlush every k layers so the GPU starts while the host is
+    // still enqueueing the rest of the token (experiment knob; 0/unset = never).
+    // Default: every layer wherever the new q4 kernel is active, i.e. Mali and the PowerVR GE8320
+    // (measured: A16 4G decode 22.9 -> 35.5 tok/s, A03s 3.69 -> 4.26 tok/s); off elsewhere (Adreno keeps
+    // its existing behaviour; on the Adreno 610 it measured no gain). NNOPT_FLUSH_EVERY=k overrides.
+    static const int flush_every = [&] {
+      if (const char* e = std::getenv("NNOPT_FLUSH_EVERY")) return std::atoi(e);
+      return nnopt_mali_q4_active(queue) ? 1 : 0;
+    }();
+    if (flush_every > 0 && ((i + 1) % flush_every) == 0) clFlush(queue);
   }
 
   // Final pre-lm_head norm — borrowed.
@@ -330,10 +342,20 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     logits.clear();
   } else {
 #ifdef NNOPT_USE_FP16
+#if defined(__aarch64__)
+    // Hardware fp16->fp32 (NEON fcvt): exact, same values as nnopt_f16_to_f32, ~10x cheaper.
+    const __fp16* h = reinterpret_cast<const __fp16*>(row_storage.data());
+    for (int i = 0; i < MODEL_CONFIG::VOCAB_SIZE; ++i) logits[i] = (float)h[i];
+#else
     for (int i = 0; i < MODEL_CONFIG::VOCAB_SIZE; ++i) logits[i] = nnopt_f16_to_f32((uint16_t)row_storage[i]);
+#endif
 #else
     for (int i = 0; i < MODEL_CONFIG::VOCAB_SIZE; ++i) logits[i] = (float)row_storage[i];
 #endif
+  }
+  // NNOPT_DUMP_LOGITS=<file>: append every returned logits row (float32) for A/B checks.
+  if (const char* dp = std::getenv("NNOPT_DUMP_LOGITS"); dp && dp[0] && !logits.empty()) {
+    if (FILE* f = std::fopen(dp, "ab")) { std::fwrite(logits.data(), sizeof(float), logits.size(), f); std::fclose(f); }
   }
   NNOPT_CHECKPOINT("forward() complete");
   return logits;
@@ -744,15 +766,22 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
   }
 
   // Non-greedy or 1-token decode: original blocking loop.
+  // NNOPT_DECODE_TIMING=1: host-side split of each decode step (forward incl. GPU wait vs sampler).
+  static const bool dtime = [] { const char* e = std::getenv("NNOPT_DECODE_TIMING"); return e && e[0] == '1'; }();
+  double t_fwd_ms = 0.0, t_smp_ms = 0.0; int t_n = 0;
+  auto now_ms = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
   for (int i = 1; i < max_new_tokens; i++) {
     const int pos = (int)prompt_ids.size() + (i - 1);
     if (greedy_fast) {
       next_token = forward_greedy(std::vector<int32_t>{next_token}, pos);
       if (next_token < 0) { NNOPT_ERROR("decode forward_greedy failed"); break; }
     } else {
+      const double t0 = dtime ? now_ms() : 0.0;
       auto logits = forward(std::vector<int32_t>{next_token}, pos);
       if (logits.empty()) { NNOPT_ERROR("decode forward() returned empty logits"); break; }
+      const double t1 = dtime ? now_ms() : 0.0;
       next_token = sampler.sample(logits, generated);
+      if (dtime) { t_fwd_ms += t1 - t0; t_smp_ms += now_ms() - t1; ++t_n; }
     }
     ids.push_back(next_token);
     generated.push_back(next_token);
@@ -761,6 +790,8 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
     if (on_token) on_token(next_token, ids);
   }
 
+  if (dtime && t_n > 0)
+    std::fprintf(stderr, "NNOPT_DTIME: steps=%d forward=%.2f ms/tok sampler=%.2f ms/tok\n", t_n, t_fwd_ms / t_n, t_smp_ms / t_n);
   NNOPT_CHECKPOINT("generate() complete");
   return ids;
 }

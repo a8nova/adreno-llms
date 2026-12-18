@@ -724,6 +724,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "NNOPT_QUANT=q4: registered " << registered << " q4 weights for GEMV fast path" << std::endl;
         // Optional on-device kernel sweep (NNOPT_SWEEP=1). No-op otherwise.
         nnopt_q4_sweep(cl_ctx.queue());
+        nnopt_mali_q4_sweep(cl_ctx.queue());
     }
 
     // Create model. Constructor stores refs only — kernel builds and per-layer

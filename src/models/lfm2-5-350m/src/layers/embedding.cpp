@@ -77,8 +77,11 @@ cl_mem Embedding::forward(cl_command_queue queue, const int* input_ids, int seq_
   err |= clSetKernelArg(kernel_, 4, sizeof(int),    &hidden);
   if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("Embedding: setArgs: %d", err); return nullptr; }
 
-  size_t gws[1] = {(size_t)seq_len};
-  err = clEnqueueNDRangeKernel(queue, kernel_, 1, nullptr, gws, nullptr, 0, nullptr,
+  // One work-item per element; hidden (1024) is a multiple of 64, so the explicit
+  // local size always divides the global size.
+  size_t gws[1] = {(size_t)seq_len * (size_t)hidden};
+  size_t lws[1] = {64};
+  err = clEnqueueNDRangeKernel(queue, kernel_, 1, nullptr, gws, lws, 0, nullptr,
                                KernelProfiler::event_for("embedding"));
   if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("Embedding: enqueue: %d", err); return nullptr; }
   NNOPT_DEBUG_SYNC(queue);
@@ -125,8 +128,9 @@ cl_mem Embedding::forward_from_device_token(cl_command_queue queue, cl_mem token
   err |= clSetKernelArg(kernel_, 4, sizeof(int),    &hidden);
   if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("Embedding(chained): setArgs: %d", err); return nullptr; }
 
-  size_t gws[1] = {1};
-  err = clEnqueueNDRangeKernel(queue, kernel_, 1, nullptr, gws, nullptr, 0, nullptr,
+  size_t gws[1] = {(size_t)hidden};
+  size_t lws[1] = {64};
+  err = clEnqueueNDRangeKernel(queue, kernel_, 1, nullptr, gws, lws, 0, nullptr,
                                KernelProfiler::event_for("embedding_chained"));
   if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("Embedding(chained): enqueue: %d", err); return nullptr; }
   return buf_out_;  // BORROWED

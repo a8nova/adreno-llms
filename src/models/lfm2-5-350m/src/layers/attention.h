@@ -69,6 +69,10 @@ private:
     cl_kernel scores_kernel_ = nullptr;
     cl_kernel softmax_kernel_ = nullptr;
     cl_kernel out_kernel_ = nullptr;
+    // Decode-only (seq_q == 1) softmax / P.V, used on Mali (see attention.cl). Null = unused.
+    cl_kernel softmax_dec_kernel_ = nullptr;
+    cl_kernel out_dec_kernel_ = nullptr;
+    int use_decode_attn_ = -1;
     cl_kernel kv_write_kernel_ = nullptr;  // decode-only NDRange replacement for KV-cache copy
 
     // Per-head RMSNorm for query/key (Lfm2 q_layernorm/k_layernorm,

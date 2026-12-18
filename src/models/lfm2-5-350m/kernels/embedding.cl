@@ -12,15 +12,14 @@ __kernel void embedding_forward(
     __global storage_t* out,
     const int seq_len,
     const int hidden_size) {
-  const int t = get_global_id(0);
-  if (t >= seq_len) return;
+  // One work-item per output element (was one work-item per token looping over all
+  // hidden_size elements serially: ~0.23 ms per decode token on a Mali-G57).
+  const int gid = get_global_id(0);
+  if (gid >= seq_len * hidden_size) return;
+  const int t = gid / hidden_size;
+  const int d = gid - t * hidden_size;
   const int token_id = input_ids[t];
   if (token_id < 0) return;
-
-  const int src_base = token_id * hidden_size;
-  const int dst_base = t * hidden_size;
-  for (int d = 0; d < hidden_size; ++d) {
-    const float v = LOAD(embed, src_base + d);
-    STORE(out, dst_base + d, v);
-  }
+  const float v = LOAD(embed, token_id * hidden_size + d);
+  STORE(out, t * hidden_size + d, v);
 }

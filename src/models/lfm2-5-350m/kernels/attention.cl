@@ -178,3 +178,78 @@ __kernel void kv_write(
   if (gid >= kv_dim) return;
   STORE(cache, start_pos * kv_dim + gid, LOAD(src, gid));
 }
+
+#ifdef USE_FP16
+// ── Decode (seq_q == 1) variants of softmax and P·V ────────────────────────────
+// The general kernels above give softmax ONE work-item per head (16 serial threads
+// walking seq_k three times) and P·V one work-item per (head, 4 dims) walking all of
+// seq_k. Both are latency bound and grow linearly with context. These use one 128-wide
+// work-group per head and split seq_k across lanes. Same per-element math and the same
+// half-precision scores buffer; only the order of the float sums changes.
+#define DEC_WG 128
+__kernel __attribute__((reqd_work_group_size(DEC_WG, 1, 1)))
+void gqa_softmax_decode(__global storage_t* scores, const int seq_k) {
+  const int base = (int)get_group_id(0) * seq_k;
+  const int lid  = (int)get_local_id(0);
+  __local float red[DEC_WG];
+  float m = -3.402823466e+38f;
+  for (int c = lid; c < seq_k; c += DEC_WG) m = fmax(m, LOAD(scores, base + c));
+  red[lid] = m;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int s = DEC_WG / 2; s > 0; s >>= 1) {
+    if (lid < s) red[lid] = fmax(red[lid], red[lid + s]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  const float maxv = red[0];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float sum = 0.0f;
+  for (int c = lid; c < seq_k; c += DEC_WG) {
+    const float e = exp(LOAD(scores, base + c) - maxv);
+    sum += e;
+    STORE(scores, base + c, e);
+  }
+  red[lid] = sum;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int s = DEC_WG / 2; s > 0; s >>= 1) {
+    if (lid < s) red[lid] += red[lid + s];
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  const float inv = 1.0f / (red[0] + 1e-20f);
+  // Each lane rescales only the elements it wrote itself: no cross-lane hazard.
+  for (int c = lid; c < seq_k; c += DEC_WG) STORE(scores, base + c, LOAD(scores, base + c) * inv);
+}
+
+// One work-group per q head: lane = (slice, d4). head_dim/4 must divide DEC_WG.
+__kernel __attribute__((reqd_work_group_size(DEC_WG, 1, 1)))
+void gqa_attn_out_decode(__global const storage_t* scores,
+                         __global const storage_t* v_cache,
+                         __global storage_t* out,
+                         const int seq_k,
+                         const int num_q_heads,
+                         const int num_kv_heads,
+                         const int head_dim) {
+  const int qh  = (int)get_group_id(0);
+  const int lid = (int)get_local_id(0);
+  const int D4  = head_dim >> 2;
+  const int TS  = DEC_WG / D4;
+  const int d4  = lid % D4;
+  const int sl  = lid / D4;
+  const int kv_dim = num_kv_heads * head_dim;
+  const int kvh = qh / (num_q_heads / num_kv_heads);
+  const int sb  = qh * seq_k;
+  const int vb  = kvh * head_dim + d4 * 4;
+  float4 acc = (float4)(0.0f);
+  for (int tk = sl; tk < seq_k; tk += TS) {
+    const float p = LOAD(scores, sb + tk);
+    acc += p * vload_half4(0, (__global const half*)v_cache + tk * kv_dim + vb);
+  }
+  __local float4 red[DEC_WG];
+  red[lid] = acc;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sl == 0) {
+    float4 t = red[d4];
+    for (int s = 1; s < TS; ++s) t += red[s * D4 + d4];
+    vstore_half4(t, 0, (__global half*)out + qh * head_dim + d4 * 4);
+  }
+}
+#endif

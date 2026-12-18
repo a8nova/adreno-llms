@@ -10,6 +10,9 @@
 #include <cstring>      // strstr for the device denylist
 #include <cctype>       // tolower         // memset for cl_image_desc
 #include <unordered_map>
+#include <functional>
+#include <cmath>
+#include <ctime>
 
 #include <fstream>
 #include <cstring>
@@ -973,25 +976,13 @@ static bool ensure_gemv_m1_q4_program(cl_command_queue queue) {
         return false;
     }
     std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const char* src_cstr = src.c_str();
-    size_t src_len = src.size();
-    cl_int err;
-    s_gemv_m1_q4_prog = clCreateProgramWithSource(ctx, 1, &src_cstr, &src_len, &err);
-    if (err != CL_SUCCESS) {
-        NNOPT_ERROR_FMT("gemv_m1_q4: clCreateProgramWithSource failed (%d)", (int)err);
-        return false;
-    }
-    err = clBuildProgram(s_gemv_m1_q4_prog, 1, &device, "-cl-fast-relaxed-math", nullptr, nullptr);
-    if (err != CL_SUCCESS) {
-        size_t log_size = 0;
-        clGetProgramBuildInfo(s_gemv_m1_q4_prog, device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
-        if (log_size > 0) {
-            std::vector<char> log(log_size + 1, 0);
-            clGetProgramBuildInfo(s_gemv_m1_q4_prog, device, CL_PROGRAM_BUILD_LOG, log_size, log.data(), nullptr);
-            fprintf(stderr, "gemv_m1_q4 build log: %s\n", log.data());
-        }
-        clReleaseProgram(s_gemv_m1_q4_prog);
-        s_gemv_m1_q4_prog = nullptr;
+    cl_int err = CL_SUCCESS;
+    // Through the on-device kernel_cache like every other program (this one used to be rebuilt from
+    // source on every process start: ~0.2 s on a Galaxy A16, ~1.0 s on a Galaxy A06). The source does
+    // not use USE_FP16, so the extra define the cached builder adds changes nothing.
+    s_gemv_m1_q4_prog = OpenCLContext::build_cached_program_from_queue(queue, src, "-cl-fast-relaxed-math");
+    if (!s_gemv_m1_q4_prog) {
+        NNOPT_ERROR_FMT("gemv_m1_q4: program build failed%s", "");
         return false;
     }
     s_gemv_m1_k1024_no4_img_q4 = clCreateKernel(s_gemv_m1_q4_prog, "gemv_m1_k1024_q4_no4_img", &err);
@@ -1568,10 +1559,27 @@ void nnopt_q4_sweep(cl_command_queue queue) {
 
 // Q4 image-path GEMV dispatch. Returns false on miss (caller falls through to
 // int8 if registered there, otherwise to fp16).
-static bool run_gemv_m1_image_q4(cl_command_queue queue, int N, int K, cl_mem W, cl_mem x, cl_mem out) {
+static bool run_gemv_m1_image_q4_legacy(cl_command_queue queue, int N, int K, cl_mem W, cl_mem x, cl_mem out) {
     auto it = s_q4_aux.find(W);
     if (it == s_q4_aux.end()) return false;
     if (!ensure_gemv_m1_q4_program(queue)) return false;
+
+    // Texture gate. s_img_from_buffer_ok is only set inside prepare_q4_entry(), which runs after the
+    // nnopt_image_row_ok() check below, so in 9b6cc08 the q4 texture kernels are unreachable on every GPU.
+    // Initialising it first is ON only for the Adreno 610 (measured there: decode 1.11 -> 5.41 tok/s, same text);
+    // NNOPT_Q4_TEX=1/0 forces it on/off anywhere. Other GPUs keep their current (buffer) behaviour.
+    {
+        static const bool tex_init = [&] {
+            if (const char* e = getenv("NNOPT_Q4_TEX")) return e[0] == '1';
+            cl_device_id dev = nullptr; char ver[256] = {0};
+            if (clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr) != CL_SUCCESS || !dev) return false;
+            clGetDeviceInfo(dev, CL_DEVICE_VERSION, sizeof(ver) - 1, ver, nullptr);
+            const bool a610 = strstr(ver, "Adreno(TM) 610") != nullptr;
+            if (a610) { fprintf(stderr, "NNOPT_Q4TEX: Adreno 610 -> q4 texture path enabled\n"); fflush(stderr); }
+            return a610;
+        }();
+        if (tex_init && !s_img_limits_known) prepare_q4_entry(queue, W);
+    }
 
     // ── Buffer path: no image2d_t at all ────────────────────────────────────
     // Taken when the texture path is unavailable for this device (PowerVR Rogue,
@@ -1692,6 +1700,546 @@ static bool run_gemv_m1_image_q4(cl_command_queue queue, int N, int K, cl_mem W,
     if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("gemv_m1_image_q4 enqueue: %d K=%d N=%d", err, K, N); return false; }
     if (!nnopt_validate_kernel_once(queue, k, lbl_kernel_name(k))) return false;
     return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mali Q4 GEMV (kernels/gemv_m1_q4_mali.cl).
+//
+// The legacy q4 kernels above were shaped for Adreno: one row per 64-lane group, two
+// 4-byte texels per lane per row, then a 6-barrier __local tree reduction. On Mali the
+// local memory is cache-backed and barriers are expensive, so that shape spends about
+// as much time reducing as computing. The Mali kernel gives each row LPR lanes that walk
+// whole 16-byte blocks (one uint4 / one RGBA32UI texel = 32 weights), keeps RPL rows per
+// lane in flight, and sums lanes with one barrier or a sub-group reduction.
+//
+// Selection: on by default when CL_DEVICE_NAME contains "Mali"; everything else keeps the
+// legacy path untouched. NNOPT_MALI_Q4=0 forces it off, =1 forces it on (any GPU, for A/B).
+// Safety: the first call of every (N,K) shape also runs the legacy kernel on the same input
+// and compares; a mismatch (err/rms >= 2e-2) or a kernel fault disables the Mali path for
+// that shape for the rest of the process (falls back to legacy, i.e. today's behaviour).
+// Geometry per shape comes from the on-device sweep (NNOPT_MALI_SWEEP=1); see the tables.
+// ─────────────────────────────────────────────────────────────────────────────
+struct MaliQ4Cfg { int lpr, rpl, wg, img, mt, hm, sg; };
+struct MaliQ4Geom { int N, K; MaliQ4Cfg c; };
+
+// MEASURED geometry, NNOPT_MALI_SWEEP=1 on a Galaxy A16 4G (Mali-G57 MC2, r32p1 driver),
+// LFM2.5-230M q4, real weights, every row checked against a CPU fp64 reference.
+// ms/call (legacy q4 buffer kernel -> this kernel); half-math (hm=1) won two shapes by
+// <4% and was left out on purpose: it is not bit-faithful to the fp32 path.
+//   N      K     lpr rpl  wg    legacy ms   ms      GB/s
+//   65536  1024   4   4   64    17.742     5.548   6.80   <- lm_head
+//   3072   1024   2   2   64     0.833     0.351   5.04
+//   2560   1024   4   2   64     1.265     0.324   4.56   <- w1/w3 (also the fused SwiGLU)
+//   1024   2560   8   2   64     0.814     0.418   3.54   <- w2
+//   1024   1024   2   1  128     0.624     0.205   2.89
+//    512   1024   2   2  128     0.197     0.141   2.11
+// The image (RGBA32UI) variant could not be built on this driver (row pitch alignment),
+// the mask-trick dequant (mt=1) was 2-8x SLOWER, and lpr=1 (row per lane) lost everywhere.
+static const MaliQ4Geom kQ4GeomMali[] = {
+    {65536, 1024, {4, 4,  64, 0, 0, 0, 0}},
+    { 3072, 1024, {2, 2,  64, 0, 0, 0, 0}},
+    { 2560, 1024, {4, 2,  64, 0, 0, 0, 0}},
+    { 1024, 2560, {8, 2,  64, 0, 0, 0, 0}},
+    { 1024, 1024, {2, 1, 128, 0, 0, 0, 0}},
+    {  512, 1024, {2, 2, 128, 0, 0, 0, 0}},
+};
+// Bifrost note (Galaxy A06, Mali-G52 MC2): the isolated sweep picked a different table (per-token GEMV
+// 45.8 -> 37.2 ms in the sweep), but in the full model it was SLOWER (decode 19.5 -> 18.6 tok/s, 3 runs) and
+// flipped one near-tie greedy token on 1 of 7 prompts, so Bifrost uses the table above as well.
+// Adreno 610 (moto g(9) play): the legacy q4 buffer kernel spills registers there (NNOPT_KRES wg_max=96,
+// private=280 B, 0.13-0.30 GB/s, decode 1.11 tok/s). This kernel (one row per lane) measured 4.23 tok/s, but the
+// existing q4 TEXTURE kernels measured 5.41 tok/s on the same phone, so the 610 gets the texture path instead
+// (see run_gemv_m1_image_q4_legacy) and this kernel stays off there.
+// MEASURED on a Galaxy A03s (SM-S134DL, PowerVR GE8320, OpenCL 1.2), NNOPT_MALI_SWEEP=1 with NNOPT_MALI_Q4=1.
+// The legacy kernel spills here too (private=180 B). Sweep per-token GEMV: legacy 419 ms -> 212 ms; in the full
+// model decode went 2.33 -> 3.67 tok/s (2 runs) with identical sampled text.
+//   N      K     lpr rpl  wg    legacy ms   ms
+//   65536  1024   8   4  128    91.362    49.444
+//   3072   1024   8   4  128     5.374     2.697
+//   2560   1024   8   4   64     5.239     2.501
+//   1024   2560   8   4  128     5.576     3.109
+//   1024   1024   4   4  256     2.168     0.919
+//    512   1024  16   4   64     1.403     0.759
+// Only "PowerVR GE8320" was measured, so only it is enabled. The fused SwiGLU kernel failed its self-check
+// on this GPU (err/rms 0.03) and is therefore limited to Mali (verified there).
+static const MaliQ4Geom kQ4GeomGE8320[] = {
+    {65536, 1024, { 8, 4, 128, 0, 0, 0, 0}},
+    { 3072, 1024, { 8, 4, 128, 0, 0, 0, 0}},
+    { 2560, 1024, { 8, 4,  64, 0, 0, 0, 0}},
+    { 1024, 2560, { 8, 4, 128, 0, 0, 0, 0}},
+    { 1024, 1024, { 4, 4, 256, 0, 0, 0, 0}},
+    {  512, 1024, {16, 4,  64, 0, 0, 0, 0}},
+};
+static bool s_q4alt_ge8320 = false;
+static const MaliQ4Cfg kQ4MaliDefault = {4, 2, 64, 0, 0, 0, 0};
+
+static int         s_mali_state = -1;      // -1 unknown, 0 off, 1 on
+static std::string s_mali_src;
+static std::map<std::string, cl_kernel> s_mali_kernels;          // opts -> kernel (nullptr = failed)
+static std::unordered_map<cl_mem, cl_mem> s_mali_img;            // W -> RGBA32UI view (nullptr = n/a)
+static std::map<std::pair<int,int>, int> s_mali_shape_ok;        // 1 verified, 0 disabled
+static std::map<std::pair<int,int>, MaliQ4Cfg> s_mali_override;  // NNOPT_MALI_Q4_CFG
+static bool        s_mali_have_override_all = false;
+static MaliQ4Cfg   s_mali_override_all = kQ4MaliDefault;
+
+static bool mali_load_src() {
+    if (!s_mali_src.empty()) return true;
+    std::ifstream f("kernels/gemv_m1_q4_mali.cl", std::ios::binary);
+    if (!f.is_open()) return false;
+    s_mali_src.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return !s_mali_src.empty();
+}
+
+// "l,r,w,i,m,h,s" or "N:K=l,r,w,i,m,h,s;N:K=..." (a bare cfg applies to every shape).
+static void mali_parse_override(const char* e) {
+    std::string all(e);
+    size_t pos = 0;
+    while (pos < all.size()) {
+        size_t semi = all.find(';', pos);
+        std::string item = all.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
+        pos = (semi == std::string::npos) ? all.size() : semi + 1;
+        MaliQ4Cfg c = kQ4MaliDefault; int n = 0, k = 0;
+        size_t eq = item.find('=');
+        const char* cfgs = item.c_str();
+        if (eq != std::string::npos) {
+            if (sscanf(item.c_str(), "%d:%d", &n, &k) != 2) continue;
+            cfgs = item.c_str() + eq + 1;
+        }
+        if (sscanf(cfgs, "%d,%d,%d,%d,%d,%d,%d", &c.lpr, &c.rpl, &c.wg, &c.img, &c.mt, &c.hm, &c.sg) != 7) continue;
+        if (eq == std::string::npos) { s_mali_have_override_all = true; s_mali_override_all = c; }
+        else s_mali_override[{n, k}] = c;
+    }
+}
+
+static bool mali_q4_enabled(cl_command_queue queue) {
+    if (s_mali_state >= 0) return s_mali_state == 1;
+    s_mali_state = 0;
+    const char* e = getenv("NNOPT_MALI_Q4");
+    cl_device_id dev = nullptr;
+    char name[256] = {0};
+    if (clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr) == CL_SUCCESS && dev)
+        clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
+    char lname[256]; snprintf(lname, sizeof(lname), "%s", name); nnopt_lower(lname);
+    const bool is_mali = strstr(lname, "mali") != nullptr;
+    s_q4alt_ge8320 = !is_mali && strstr(lname, "powervr ge8320");
+    bool want = is_mali || s_q4alt_ge8320;
+    if (e && e[0] == '0') want = false;
+    if (e && e[0] == '1') want = true;
+    if (const char* o = getenv("NNOPT_MALI_Q4_CFG")) mali_parse_override(o);
+    if (want && !mali_load_src()) {
+        fprintf(stderr, "NNOPT_MALIQ4: kernels/gemv_m1_q4_mali.cl missing -> legacy q4 path\n");
+        want = false;
+    }
+    s_mali_state = want ? 1 : 0;
+    fprintf(stderr, "NNOPT_MALIQ4: device='%s' -> Mali q4 GEMV %s%s%s\n", name, want ? "ON" : "off",
+            want ? (s_q4alt_ge8320 ? " (PowerVR GE8320 table)" : " (Mali table)") : "",
+            (e && (e[0] == '0' || e[0] == '1')) ? " (NNOPT_MALI_Q4)" : "");
+    fflush(stderr);
+    return want;
+}
+
+static std::string mali_opts(const MaliQ4Cfg& c, int KB) {
+    char o[200];
+    snprintf(o, sizeof(o), "-DKB=%d -DLPR=%d -DRPL=%d -DWG=%d -DIMG=%d -DMT=%d -DHM=%d -DSG=%d -cl-fast-relaxed-math",
+             KB, c.lpr, c.rpl, c.wg, c.img, c.mt, c.hm, c.sg);
+    return o;
+}
+
+static cl_kernel mali_kernel(cl_command_queue queue, const MaliQ4Cfg& c, int KB) {
+    const std::string opts = mali_opts(c, KB);
+    auto it = s_mali_kernels.find(opts);
+    if (it != s_mali_kernels.end()) return it->second;
+    cl_kernel k = nullptr;
+    if (mali_load_src()) {
+        cl_program p = OpenCLContext::build_cached_program_from_queue(queue, s_mali_src, opts);
+        if (p) {
+            cl_int err = CL_SUCCESS;
+            k = clCreateKernel(p, "gemv_q4_mali", &err);
+            if (err != CL_SUCCESS) k = nullptr;
+        }
+    }
+    s_mali_kernels[opts] = k;
+    return k;
+}
+
+// RGBA32UI image2d view of a q4 weight: one texel = one 16-byte block, width K/32, height N.
+static cl_mem mali_image(cl_command_queue queue, cl_mem W, int N, int K) {
+    auto it = s_mali_img.find(W);
+    if (it != s_mali_img.end()) return it->second;
+    cl_mem img = nullptr;
+    cl_context ctx = nullptr; cl_device_id dev = nullptr;
+    clGetCommandQueueInfo(queue, CL_QUEUE_CONTEXT, sizeof(ctx), &ctx, nullptr);
+    clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE,  sizeof(dev), &dev, nullptr);
+    size_t max_w = 0, max_h = 0; cl_bool sup = CL_FALSE; cl_uint pa = 0;
+    clGetDeviceInfo(dev, CL_DEVICE_IMAGE_SUPPORT, sizeof(sup), &sup, nullptr);
+    clGetDeviceInfo(dev, CL_DEVICE_IMAGE2D_MAX_WIDTH,  sizeof(max_w), &max_w, nullptr);
+    clGetDeviceInfo(dev, CL_DEVICE_IMAGE2D_MAX_HEIGHT, sizeof(max_h), &max_h, nullptr);
+    clGetDeviceInfo(dev, CL_DEVICE_IMAGE_PITCH_ALIGNMENT, sizeof(pa), &pa, nullptr);
+    const size_t wpx = (size_t)(K / 32);
+    if (sup == CL_TRUE && !nnopt_no_images_forced() && !nnopt_device_is_denied_texture(dev) &&
+        wpx <= max_w && (size_t)N <= max_h && (pa == 0 || (wpx % pa) == 0)) {
+        cl_image_format fmt; fmt.image_channel_order = CL_RGBA; fmt.image_channel_data_type = CL_UNSIGNED_INT32;
+        cl_image_desc d; std::memset(&d, 0, sizeof(d));
+        d.image_type = CL_MEM_OBJECT_IMAGE2D; d.image_width = wpx; d.image_height = (size_t)N; d.buffer = W;
+        cl_int err = CL_SUCCESS;
+        img = clCreateImage(ctx, CL_MEM_READ_ONLY, &fmt, &d, nullptr, &err);
+        if (err != CL_SUCCESS) img = nullptr;
+    }
+    s_mali_img[W] = img;
+    return img;
+}
+
+static MaliQ4Cfg mali_cfg_for(int N, int K) {
+    auto o = s_mali_override.find({N, K});
+    if (o != s_mali_override.end()) return o->second;
+    if (s_mali_have_override_all) return s_mali_override_all;
+    if (s_q4alt_ge8320) { for (const MaliQ4Geom& g : kQ4GeomGE8320) if (g.N == N && g.K == K) return g.c; }
+    else                { for (const MaliQ4Geom& g : kQ4GeomMali)        if (g.N == N && g.K == K) return g.c; }
+    return kQ4MaliDefault;
+}
+
+static bool mali_dispatch(cl_command_queue queue, const MaliQ4Cfg& c, int N, int K,
+                          cl_mem W, cl_mem scale, cl_mem x, cl_mem out, bool profile) {
+    if (c.lpr <= 0 || c.rpl <= 0 || c.wg <= 0 || (c.wg % c.lpr) != 0 || (K % 32) != 0) return false;
+    cl_kernel k = mali_kernel(queue, c, K / 32);
+    if (!k || nnopt_kernel_is_dead(k)) return false;
+    cl_mem wv = W;
+    if (c.img) { wv = mali_image(queue, W, N, K); if (!wv) return false; }
+    {   // the per-kernel work-group limit can be below the device max (registers)
+        cl_device_id dev = nullptr; size_t kmax = 0;
+        clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr);
+        if (clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kmax), &kmax, nullptr) == CL_SUCCESS &&
+            kmax < (size_t)c.wg) return false;
+    }
+    clSetKernelArg(k, 0, sizeof(cl_mem), &x);
+    clSetKernelArg(k, 1, sizeof(cl_mem), &wv);
+    clSetKernelArg(k, 2, sizeof(cl_mem), &scale);
+    clSetKernelArg(k, 3, sizeof(cl_mem), &out);
+    clSetKernelArg(k, 4, sizeof(int),    &N);
+    const size_t rows_per_wg = (size_t)(c.wg / c.lpr) * (size_t)c.rpl;
+    size_t gws = ((N + rows_per_wg - 1) / rows_per_wg) * (size_t)c.wg;
+    size_t lws = (size_t)c.wg;
+    cl_event* evt = nullptr;
+    if (profile) {
+        char lbl[64]; snprintf(lbl, sizeof(lbl), "q4mali_N%d_K%d", N, K);
+        evt = KernelProfiler::event_for(lbl);
+    }
+    return clEnqueueNDRangeKernel(queue, k, 1, nullptr, &gws, &lws, 0, nullptr, evt) == CL_SUCCESS;
+}
+
+// err = max|a-b| / rms(ref), the same metric NNOPT_SWEEP uses.
+static double mali_err(const std::vector<uint16_t>& ref, const std::vector<uint16_t>& got) {
+    double ss = 0.0, mx = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double a = nnopt_f16_to_f32(ref[i]), b = nnopt_f16_to_f32(got[i]);
+        ss += a * a; mx = std::max(mx, std::fabs(a - b));
+        if (std::isnan(b)) return 1e30;
+    }
+    const double rms = std::sqrt(ss / (double)std::max<size_t>(1, ref.size()));
+    return rms > 0.0 ? mx / rms : mx;
+}
+
+static bool run_gemv_q4_mali(cl_command_queue queue, int N, int K, cl_mem W, cl_mem x, cl_mem out) {
+    if (!mali_q4_enabled(queue)) return false;
+    auto it = s_q4_aux.find(W);
+    if (it == s_q4_aux.end()) return false;
+    const Q4Aux& a = it->second;
+    cl_mem Wq = a.W_q4 ? a.W_q4 : W;
+    cl_mem sc = a.scale_root;
+    if (!Wq || !sc) return false;
+    const std::pair<int,int> key{N, K};
+    auto st = s_mali_shape_ok.find(key);
+    if (st != s_mali_shape_ok.end() && st->second == 0) return false;
+    const MaliQ4Cfg c = mali_cfg_for(N, K);
+    if (st != s_mali_shape_ok.end()) return mali_dispatch(queue, c, N, K, Wq, sc, x, out, true);
+
+    // First call for this shape: run both kernels on the same input and compare.
+    auto disable = [&](const char* why, double err) {
+        s_mali_shape_ok[key] = 0;
+        fprintf(stderr, "NNOPT_MALIQ4: N=%d K=%d DISABLED (%s, err/rms=%.4g) -> legacy kernel\n", N, K, why, err);
+        fflush(stderr);
+        return false;
+    };
+    if (!mali_dispatch(queue, c, N, K, Wq, sc, x, out, true)) return disable("dispatch failed", 0.0);
+    if (clFinish(queue) != CL_SUCCESS) return disable("kernel fault", 0.0);
+    cl_context ctx = nullptr; clGetCommandQueueInfo(queue, CL_QUEUE_CONTEXT, sizeof(ctx), &ctx, nullptr);
+    cl_int err = CL_SUCCESS;
+    cl_mem ref = clCreateBuffer(ctx, CL_MEM_READ_WRITE, (size_t)N * 2, nullptr, &err);
+    if (!ref || err != CL_SUCCESS) return disable("scratch alloc", 0.0);
+    std::vector<uint16_t> hr((size_t)N), hg((size_t)N);
+    const bool ok_ref = run_gemv_m1_image_q4_legacy(queue, N, K, W, x, ref) && clFinish(queue) == CL_SUCCESS &&
+        clEnqueueReadBuffer(queue, ref, CL_TRUE, 0, (size_t)N * 2, hr.data(), 0, nullptr, nullptr) == CL_SUCCESS &&
+        clEnqueueReadBuffer(queue, out, CL_TRUE, 0, (size_t)N * 2, hg.data(), 0, nullptr, nullptr) == CL_SUCCESS;
+    clReleaseMemObject(ref);
+    if (!ok_ref) {
+        // No reference to compare against: trust nothing, keep the legacy behaviour.
+        return disable("legacy reference unavailable", 0.0);
+    }
+    const double e = mali_err(hr, hg);
+    if (!(e < 2e-2)) return disable("mismatch vs legacy", e);
+    s_mali_shape_ok[key] = 1;
+    fprintf(stderr, "NNOPT_MALIQ4: N=%d K=%d verified vs legacy (err/rms=%.2e) cfg lpr=%d rpl=%d wg=%d img=%d mt=%d hm=%d sg=%d\n",
+            N, K, e, c.lpr, c.rpl, c.wg, c.img, c.mt, c.hm, c.sg);
+    fflush(stderr);
+    return true;
+}
+
+static bool run_gemv_m1_image_q4(cl_command_queue queue, int N, int K, cl_mem W, cl_mem x, cl_mem out) {
+    if (run_gemv_q4_mali(queue, N, K, W, x, out)) return true;
+    return run_gemv_m1_image_q4_legacy(queue, N, K, W, x, out);
+}
+
+bool nnopt_mali_q4_active(cl_command_queue queue) { return mali_q4_enabled(queue); }
+
+bool nnopt_device_is_mali(cl_command_queue queue) {
+    cl_device_id dev = nullptr; char name[256] = {0};
+    if (clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr) != CL_SUCCESS || !dev) return false;
+    clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
+    nnopt_lower(name);
+    return strstr(name, "mali") != nullptr;
+}
+
+// Fused SwiGLU (gate w1 + up w3 + silu*mul) for the Mali path. Geometry = the GEMV table's
+// entry for this shape unless NNOPT_MALI_SWIGLU_CFG overrides it; NNOPT_MALI_SWIGLU=0 disables.
+static int s_swiglu_state = -1;          // -1 unchecked, 0 disabled, 1 verified
+static bool s_swiglu_have_cfg = false;
+static MaliQ4Cfg s_swiglu_cfg = kQ4MaliDefault;
+
+static cl_kernel mali_swiglu_kernel(cl_command_queue queue, const MaliQ4Cfg& c, int KB) {
+    const std::string opts = mali_opts(c, KB) + " -DSWIGLU_ONLY";
+    auto it = s_mali_kernels.find(opts);
+    if (it != s_mali_kernels.end()) return it->second;
+    cl_kernel k = nullptr;
+    if (mali_load_src()) {
+        cl_program p = OpenCLContext::build_cached_program_from_queue(queue, s_mali_src, opts);
+        if (p) { cl_int err = CL_SUCCESS; k = clCreateKernel(p, "gemv_q4_mali_swiglu", &err); if (err != CL_SUCCESS) k = nullptr; }
+    }
+    s_mali_kernels[opts] = k;
+    return k;
+}
+
+static bool mali_swiglu_dispatch(cl_command_queue queue, MaliQ4Cfg c, int N, int K,
+                                 const Q4Aux& a1, const Q4Aux& a3, cl_mem x, cl_mem out, bool profile) {
+    c.img = 0;   // fused kernel reads buffers only
+    if (c.lpr <= 0 || c.rpl <= 0 || c.wg <= 0 || (c.wg % c.lpr) != 0 || (K % 32) != 0) return false;
+    cl_kernel k = mali_swiglu_kernel(queue, c, K / 32);
+    if (!k || nnopt_kernel_is_dead(k)) return false;
+    {
+        cl_device_id dev = nullptr; size_t kmax = 0;
+        clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr);
+        if (clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kmax), &kmax, nullptr) == CL_SUCCESS &&
+            kmax < (size_t)c.wg) return false;
+    }
+    clSetKernelArg(k, 0, sizeof(cl_mem), &x);
+    clSetKernelArg(k, 1, sizeof(cl_mem), &a1.W_q4);
+    clSetKernelArg(k, 2, sizeof(cl_mem), &a1.scale_root);
+    clSetKernelArg(k, 3, sizeof(cl_mem), &a3.W_q4);
+    clSetKernelArg(k, 4, sizeof(cl_mem), &a3.scale_root);
+    clSetKernelArg(k, 5, sizeof(cl_mem), &out);
+    clSetKernelArg(k, 6, sizeof(int),    &N);
+    const size_t rows_per_wg = (size_t)(c.wg / c.lpr) * (size_t)c.rpl;
+    size_t gws = ((N + rows_per_wg - 1) / rows_per_wg) * (size_t)c.wg;
+    size_t lws = (size_t)c.wg;
+    cl_event* evt = nullptr;
+    if (profile) { char lbl[64]; snprintf(lbl, sizeof(lbl), "q4mali_swiglu_N%d_K%d", N, K); evt = KernelProfiler::event_for(lbl); }
+    return clEnqueueNDRangeKernel(queue, k, 1, nullptr, &gws, &lws, 0, nullptr, evt) == CL_SUCCESS;
+}
+
+bool pytorch_linear_q4_swiglu(cl_command_queue queue, int N, int K, cl_mem x, cl_mem W1, cl_mem W3, cl_mem out) {
+    if (s_swiglu_state == 0 || !mali_q4_enabled(queue) || s_q4alt_ge8320) return false;
+    auto i1 = s_q4_aux.find(W1), i3 = s_q4_aux.find(W3);
+    if (i1 == s_q4_aux.end() || i3 == s_q4_aux.end()) return false;
+    const Q4Aux& a1 = i1->second; const Q4Aux& a3 = i3->second;
+    if (!a1.W_q4 || !a1.scale_root || !a3.W_q4 || !a3.scale_root || a1.N != N || a3.N != N || a1.K != K || a3.K != K) return false;
+    if (s_swiglu_state < 0) {
+        if (const char* e = getenv("NNOPT_MALI_SWIGLU"); e && e[0] == '0') { s_swiglu_state = 0; return false; }
+        if (const char* o = getenv("NNOPT_MALI_SWIGLU_CFG")) {
+            MaliQ4Cfg c = kQ4MaliDefault;
+            if (sscanf(o, "%d,%d,%d,%d,%d,%d,%d", &c.lpr, &c.rpl, &c.wg, &c.img, &c.mt, &c.hm, &c.sg) == 7) { s_swiglu_cfg = c; s_swiglu_have_cfg = true; }
+        }
+    }
+    const MaliQ4Cfg c = s_swiglu_have_cfg ? s_swiglu_cfg : mali_cfg_for(N, K);
+    if (s_swiglu_state == 1) return mali_swiglu_dispatch(queue, c, N, K, a1, a3, x, out, true);
+
+    // First call: compare against the unfused path (two GEMVs + host silu*mul from the
+    // same half-rounded intermediates the silu_mul kernel would see).
+    auto disable = [&](const char* why, double err) {
+        s_swiglu_state = 0;
+        fprintf(stderr, "NNOPT_MALIQ4: fused SwiGLU N=%d K=%d DISABLED (%s, err/rms=%.4g) -> unfused path\n", N, K, why, err);
+        fflush(stderr);
+        return false;
+    };
+    if (!mali_swiglu_dispatch(queue, c, N, K, a1, a3, x, out, true)) return disable("dispatch failed", 0.0);
+    if (clFinish(queue) != CL_SUCCESS) return disable("kernel fault", 0.0);
+    cl_context ctx = nullptr; clGetCommandQueueInfo(queue, CL_QUEUE_CONTEXT, sizeof(ctx), &ctx, nullptr);
+    cl_int err = CL_SUCCESS;
+    cl_mem g = clCreateBuffer(ctx, CL_MEM_READ_WRITE, (size_t)N * 2, nullptr, &err);
+    cl_mem u = clCreateBuffer(ctx, CL_MEM_READ_WRITE, (size_t)N * 2, nullptr, &err);
+    std::vector<uint16_t> hg((size_t)N), hu((size_t)N), ho((size_t)N), ref((size_t)N);
+    const bool ok = g && u && run_gemv_m1_image_q4(queue, N, K, W1, x, g) && run_gemv_m1_image_q4(queue, N, K, W3, x, u) &&
+        clFinish(queue) == CL_SUCCESS &&
+        clEnqueueReadBuffer(queue, g, CL_TRUE, 0, (size_t)N * 2, hg.data(), 0, nullptr, nullptr) == CL_SUCCESS &&
+        clEnqueueReadBuffer(queue, u, CL_TRUE, 0, (size_t)N * 2, hu.data(), 0, nullptr, nullptr) == CL_SUCCESS &&
+        clEnqueueReadBuffer(queue, out, CL_TRUE, 0, (size_t)N * 2, ho.data(), 0, nullptr, nullptr) == CL_SUCCESS;
+    if (g) clReleaseMemObject(g);
+    if (u) clReleaseMemObject(u);
+    if (!ok) return disable("unfused reference unavailable", 0.0);
+    for (int n = 0; n < N; ++n) {
+        const float gv = nnopt_f16_to_f32(hg[n]), uv = nnopt_f16_to_f32(hu[n]);
+        ref[n] = nnopt_f32_to_f16(gv / (1.0f + std::exp(-gv)) * uv);
+    }
+    const double e = mali_err(ref, ho);
+    if (!(e < 2e-2)) return disable("mismatch vs unfused", e);
+    s_swiglu_state = 1;
+    fprintf(stderr, "NNOPT_MALIQ4: fused SwiGLU N=%d K=%d verified vs unfused (err/rms=%.2e) cfg lpr=%d rpl=%d wg=%d\n",
+            N, K, e, c.lpr, c.rpl, c.wg);
+    fflush(stderr);
+    return true;
+}
+
+// ── On-device sweep for the Mali kernel (NNOPT_MALI_SWEEP=1) ─────────────────
+// Real registered weights, deterministic activations, CPU double-precision reference.
+// Prints one line per config and a BEST line per shape, plus the per-token GEMV total
+// (shape time x number of matrices of that shape) for legacy vs best.
+static double mali_time_ms(cl_command_queue queue, const std::function<bool()>& launch) {
+    if (!launch() || clFinish(queue) != CL_SUCCESS) return -1.0;           // warm-up + fault check
+    auto now = [] { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; };
+    double t0 = now();
+    for (int r = 0; r < 3; ++r) launch();
+    clFinish(queue);
+    double ms = (now() - t0) / 3.0;
+    int reps = ms > 0.0 ? (int)(60.0 / ms) : 50;
+    reps = std::max(3, std::min(reps, 60));
+    t0 = now();
+    for (int r = 0; r < reps; ++r) launch();
+    if (clFinish(queue) != CL_SUCCESS) return -1.0;
+    return (now() - t0) / reps;
+}
+
+void nnopt_mali_q4_sweep(cl_command_queue queue) {
+    const char* e = getenv("NNOPT_MALI_SWEEP");
+    if (!(e && e[0] != '0' && e[0] != '\0')) return;
+    if (s_q4_aux.empty() || !ensure_gemv_m1_q4_program(queue) || !mali_load_src()) {
+        fprintf(stderr, "NNOPT_MALISWEEP: nothing to sweep (q4 weights / kernels missing)\n"); return;
+    }
+    const bool quick = e[0] == 'q';   // NNOPT_MALI_SWEEP=q: smaller grid
+    cl_context ctx = nullptr; cl_device_id dev = nullptr;
+    clGetCommandQueueInfo(queue, CL_QUEUE_CONTEXT, sizeof(ctx), &ctx, nullptr);
+    clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE,  sizeof(dev), &dev, nullptr);
+    char name[256] = {0}; cl_uint mhz = 0, cus = 0;
+    clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
+    clGetDeviceInfo(dev, CL_DEVICE_MAX_CLOCK_FREQUENCY, sizeof(mhz), &mhz, nullptr);
+    clGetDeviceInfo(dev, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cus), &cus, nullptr);
+
+    std::map<std::pair<int,int>, int> count;
+    std::map<std::pair<int,int>, const Q4Aux*> rep;
+    for (auto& kv : s_q4_aux) {
+        const Q4Aux& a = kv.second;
+        if (!a.W_q4 || !a.scale_root) continue;
+        count[{a.N, a.K}]++;
+        if (!rep.count({a.N, a.K})) rep[{a.N, a.K}] = &a;
+    }
+    fprintf(stderr, "NNOPT_MALISWEEP: device='%s' clock=%u MHz cus=%u shapes=%zu%s\n",
+            name, mhz, cus, rep.size(), quick ? " (quick grid)" : "");
+    fflush(stderr);
+
+    std::vector<MaliQ4Cfg> grid;
+    for (int lpr : {1, 2, 4, 8, 16}) for (int rpl : {1, 2, 4}) for (int wg : {64, 128, 256}) for (int img : {0, 1}) {
+        if (quick && (wg == 128 || rpl == 1)) continue;
+        if (wg % lpr) continue;
+        grid.push_back({lpr, rpl, wg, img, 0, 0, 0});
+    }
+
+    double tot_legacy = 0.0, tot_best = 0.0, tot_bytes = 0.0;
+    std::string table;
+    for (auto& kv : rep) {
+        const int N = kv.first.first, K = kv.first.second, KB = K / 32;
+        const Q4Aux& a = *kv.second;
+        std::vector<uint8_t>  hw((size_t)N * K / 2);
+        std::vector<uint16_t> hs((size_t)N * KB);
+        clEnqueueReadBuffer(queue, a.W_q4, CL_TRUE, 0, hw.size(), hw.data(), 0, nullptr, nullptr);
+        clEnqueueReadBuffer(queue, a.scale_root, CL_TRUE, 0, hs.size() * 2, hs.data(), 0, nullptr, nullptr);
+        std::vector<uint16_t> hx((size_t)K);
+        uint32_t seed = 12345u + (uint32_t)N * 7u + (uint32_t)K;
+        for (int i = 0; i < K; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            hx[i] = nnopt_f32_to_f16(((int)(seed >> 9) % 2001 - 1000) / 1000.0f);
+        }
+        std::vector<double> xd((size_t)K);
+        for (int i = 0; i < K; ++i) xd[i] = nnopt_f16_to_f32(hx[i]);
+        std::vector<uint16_t> ref((size_t)N);
+        for (int n = 0; n < N; ++n) {
+            double acc = 0.0;
+            const uint8_t* row = hw.data() + (size_t)n * (K / 2);
+            for (int b = 0; b < KB; ++b) {
+                double d = 0.0;
+                for (int i = 0; i < 32; ++i) {
+                    const uint8_t byte = row[b * 16 + i / 2];
+                    const int q = (i & 1) ? (byte >> 4) : (byte & 0xF);
+                    d += (double)(q - 8) * xd[b * 32 + i];
+                }
+                acc += d * nnopt_f16_to_f32(hs[(size_t)n * KB + b]);
+            }
+            ref[n] = nnopt_f32_to_f16((float)acc);
+        }
+        cl_int err = CL_SUCCESS;
+        cl_mem xb = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)K * 2, hx.data(), &err);
+        cl_mem ob = clCreateBuffer(ctx, CL_MEM_READ_WRITE, (size_t)N * 2, nullptr, &err);
+        std::vector<uint16_t> got((size_t)N);
+        const double bytes = (double)N * K / 2 + (double)N * KB * 2 + (double)K * 2;
+        auto readerr = [&]() {
+            clEnqueueReadBuffer(queue, ob, CL_TRUE, 0, got.size() * 2, got.data(), 0, nullptr, nullptr);
+            return mali_err(ref, got);
+        };
+        fprintf(stderr, "NNOPT_MALISWEEP: shape N=%d K=%d x%d per token (%.2f MB/call)\n", N, K, count[kv.first], bytes / 1048576.0);
+        const double lms = mali_time_ms(queue, [&] { return run_gemv_m1_image_q4_legacy(queue, N, K, a.W_q4, xb, ob); });
+        const double lerr = lms > 0 ? readerr() : -1.0;
+        fprintf(stderr, "NNOPT_MALISWEEP:   legacy                         %8.3f ms %6.2f GB/s err %.2e\n",
+                lms, lms > 0 ? bytes / (lms * 1e6) : 0.0, lerr);
+        double best = 1e30; MaliQ4Cfg bc = kQ4MaliDefault;
+        auto try_cfg = [&](const MaliQ4Cfg& c) {
+            const double ms = mali_time_ms(queue, [&] { return mali_dispatch(queue, c, N, K, a.W_q4, a.scale_root, xb, ob, false); });
+            if (ms <= 0) {
+                fprintf(stderr, "NNOPT_MALISWEEP:   l%-2d r%d w%-3d i%d m%d h%d s%d   n/a\n", c.lpr, c.rpl, c.wg, c.img, c.mt, c.hm, c.sg);
+                return;
+            }
+            const double er = readerr();
+            const bool ok = er < 1e-2;
+            if (ok && ms < best) { best = ms; bc = c; }
+            fprintf(stderr, "NNOPT_MALISWEEP:   l%-2d r%d w%-3d i%d m%d h%d s%d   %8.3f ms %6.2f GB/s err %.2e %s\n",
+                    c.lpr, c.rpl, c.wg, c.img, c.mt, c.hm, c.sg, ms, bytes / (ms * 1e6), er, ok ? "" : "MISMATCH");
+            fflush(stderr);
+        };
+        for (const MaliQ4Cfg& c : grid) try_cfg(c);
+        // Stage 2: dequant / reduction variants on top of the stage-1 winner.
+        if (best < 1e29) {
+            const MaliQ4Cfg b0 = bc;
+            MaliQ4Cfg v = b0; v.mt = 1; try_cfg(v);
+            if (b0.lpr >= 8) { v = b0; v.sg = 1; try_cfg(v); v.mt = 1; try_cfg(v); }
+            v = b0; v.hm = 1; try_cfg(v);
+        }
+        // Fused SwiGLU (two different registered matrices of this shape), a few geometries.
+        if (getenv("NNOPT_MALI_SWEEP_FUSED")) {
+            const Q4Aux* second = nullptr;
+            for (auto& kv2 : s_q4_aux) if (kv2.second.N == N && kv2.second.K == K && &kv2.second != &a && kv2.second.W_q4) { second = &kv2.second; break; }
+            if (second) for (const MaliQ4Cfg& c : grid) {
+                if (c.img) continue;
+                const double ms = mali_time_ms(queue, [&] { return mali_swiglu_dispatch(queue, c, N, K, a, *second, xb, ob, false); });
+                fprintf(stderr, "NNOPT_MALISWEEP:   fused-swiglu l%-2d r%d w%-3d   %8.3f ms (= %.3f ms per matrix)\n", c.lpr, c.rpl, c.wg, ms, ms / 2);
+                fflush(stderr);
+            }
+        }
+        fprintf(stderr, "NNOPT_MALISWEEP: BEST N=%d K=%d -> {%d, %d, {%d, %d, %d, %d, %d, %d, %d}}  %.3f ms (%.2f GB/s) vs legacy %.3f ms  x%.2f\n",
+                N, K, N, K, bc.lpr, bc.rpl, bc.wg, bc.img, bc.mt, bc.hm, bc.sg, best, bytes / (best * 1e6), lms,
+                best > 0 ? lms / best : 0.0);
+        fflush(stderr);
+        const int cnt = count[kv.first];
+        tot_legacy += cnt * lms; tot_best += cnt * best; tot_bytes += cnt * bytes;
+        clReleaseMemObject(xb); clReleaseMemObject(ob);
+    }
+    fprintf(stderr, "NNOPT_MALISWEEP: per-token q4 GEMV total: legacy %.2f ms (%.2f GB/s) -> best %.2f ms (%.2f GB/s)\n",
+            tot_legacy, tot_bytes / (tot_legacy * 1e6), tot_best, tot_bytes / (tot_best * 1e6));
+    fflush(stderr);
 }
 
 // Separate cl_program for the silufused kernel — keeping it in gemv_m1.cl
