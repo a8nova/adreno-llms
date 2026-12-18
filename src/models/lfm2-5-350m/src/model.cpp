@@ -678,6 +678,14 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
   } else {
     auto logits = forward(prefill_ids, /*start_pos=*/past);
     if (logits.empty()) { NNOPT_ERROR("prefill forward() returned empty logits"); return ids; }
+    // Test hook: NNOPT_DUMP_LOGITS=<file> appends the prefill's last-token logits (fp32) so two
+    // engine builds can be compared numerically on the same phone. Off unless the env is set.
+    if (const char* dp = std::getenv("NNOPT_DUMP_LOGITS"); dp && dp[0]) {
+      if (FILE* df = std::fopen(dp, "ab")) {
+        std::fwrite(logits.data(), sizeof(float), logits.size(), df);
+        std::fclose(df);
+      }
+    }
     next_token = sampler.sample(logits, generated);
   }
   ids.push_back(next_token);
