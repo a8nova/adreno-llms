@@ -112,6 +112,7 @@ else()
         src/model.cpp
         src/tokenizer.cpp
         src/opencl_context.cpp
+        src/q1_mali.cpp
         src/prof.cpp
         ${LAYER_SOURCES}
     )
