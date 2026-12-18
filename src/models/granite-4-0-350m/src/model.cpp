@@ -233,6 +233,26 @@ static double g_fw_logits_read_ms = 0.0;
 static double g_fw_logits_cvt_ms  = 0.0;
 static int    g_fw_calls       = 0;
 
+// Submit queued work every few layers so the GPU starts while the host is still
+// queueing the rest.
+static inline void flush_every(cl_command_queue queue, int layer) {
+    if ((layer + 1) % 7 == 0) clFlush(queue);
+}
+
+// Copy of the last row of a [seq_len, hidden] buffer. Caller releases it.
+cl_mem Model::last_hidden_row_(cl_command_queue queue, cl_mem rows, int seq_len) {
+    const size_t bytes = (size_t)MODEL_CONFIG::HIDDEN_SIZE * sizeof(nnopt_storage_t);
+    cl_int err = CL_SUCCESS;
+    cl_mem last = clCreateBuffer(cl_ctx_.context(), CL_MEM_READ_WRITE, bytes, nullptr, &err);
+    if (err == CL_SUCCESS && last) {
+        err = clEnqueueCopyBuffer(queue, rows, last, (size_t)(seq_len - 1) * bytes, 0, bytes, 0, nullptr, nullptr);
+        if (err == CL_SUCCESS) return last;
+        clReleaseMemObject(last);
+    }
+    NNOPT_ERROR_FMT("last_hidden_row_ failed (%d)", (int)err);
+    return nullptr;
+}
+
 std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int start_pos) {
     NNOPT_CHECKPOINT("forward() started");
 
@@ -318,6 +338,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         clReleaseMemObject(residual1);
         if (!new_hidden) { NNOPT_ERROR_FMT("forward(): shared_mlp failed at layer %d", i); return {}; }
         hidden = new_hidden;
+        flush_every(queue, i);
     }
 
     // End of per-layer loop — record layers wall (includes GPU enqueue +
@@ -333,11 +354,19 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         return {};
     }
 
-    // lm_head is tied to embed_tokens.weight; run full [seq_len, vocab] then read last row
+    // Only the last row is sampled: run the output layer on it alone.
+    if (seq_len > 1) {
+        cl_mem last = last_hidden_row_(queue, final_hidden, seq_len);
+        clReleaseMemObject(final_hidden);
+        if (!last) return {};
+        final_hidden = last;
+    }
+
+    // lm_head is tied to embed_tokens.weight
     cl_mem wte = weights_.get_buffer("model.embed_tokens.weight");
     if (!wte) { NNOPT_ERROR("forward(): missing model.embed_tokens.weight for lm_head"); clReleaseMemObject(final_hidden); return {}; }
 
-    const size_t logits_elems = (size_t)seq_len * (size_t)MODEL_CONFIG::VOCAB_SIZE;
+    const size_t logits_elems = (size_t)MODEL_CONFIG::VOCAB_SIZE;
     auto t_lm_start = clk::now();
     // Persistent logits scratch (Step 6) — geometric-growth alloc, freed in
     // ~Model. Was clCreateBuffer per forward call (200 KB for decode, 1.2 MB
@@ -357,11 +386,10 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         logits_buf_cap_bytes_ = new_cap;
     }
     cl_mem logits_buf = logits_buf_;
-    if (!pytorch_linear(queue, seq_len, MODEL_CONFIG::VOCAB_SIZE, MODEL_CONFIG::HIDDEN_SIZE, final_hidden, wte, logits_buf)) {
+    if (!pytorch_linear(queue, 1, MODEL_CONFIG::VOCAB_SIZE, MODEL_CONFIG::HIDDEN_SIZE, final_hidden, wte, logits_buf)) {
         NNOPT_ERROR("forward(): pytorch_linear lm_head failed");
         clReleaseMemObject(final_hidden);
-        clReleaseMemObject(logits_buf);
-        return {};
+        return {};   // logits_buf is the persistent logits_buf_, not ours to release
     }
     NNOPT_LAYER_CHECK("lm_head", queue, logits_buf, logits_elems);
     clReleaseMemObject(final_hidden);
@@ -374,11 +402,10 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     // GPU writes to complete — so the GPU drain time is unchanged, but the
     // memcpy-to-host-buffer step is gone.
     const size_t row_bytes = (size_t)MODEL_CONFIG::VOCAB_SIZE * sizeof(nnopt_storage_t);
-    const size_t row_off = (size_t)(seq_len - 1) * row_bytes;
     auto t_read_start = clk::now();
     cl_int map_err = CL_SUCCESS;
     void* mapped = clEnqueueMapBuffer(queue, logits_buf, CL_TRUE, CL_MAP_READ,
-                                       row_off, row_bytes,
+                                       0, row_bytes,
                                        0, nullptr, nullptr, &map_err);
     auto t_read_end = clk::now();
     g_fw_logits_read_ms += std::chrono::duration<double, std::milli>(t_read_end - t_read_start).count();
@@ -541,6 +568,7 @@ int32_t Model::forward_argmax_greedy(const std::vector<int32_t>& input_ids, int 
         clReleaseMemObject(residual1);
         if (!new_hidden) { NNOPT_ERROR_FMT("forward_argmax_greedy(): shared_mlp failed at layer %d", i); return -1; }
         hidden = new_hidden;
+        flush_every(queue, i);
     }
 
     auto t_layers_end = clk::now();
@@ -550,10 +578,18 @@ int32_t Model::forward_argmax_greedy(const std::vector<int32_t>& input_ids, int 
     clReleaseMemObject(hidden);
     if (!final_hidden) { NNOPT_ERROR("forward_argmax_greedy(): final_norm failed"); return -1; }
 
+    // Only the last row is sampled: run the output layer on it alone.
+    if (seq_len > 1) {
+        cl_mem last = last_hidden_row_(queue, final_hidden, seq_len);
+        clReleaseMemObject(final_hidden);
+        if (!last) return -1;
+        final_hidden = last;
+    }
+
     cl_mem wte = weights_.get_buffer("model.embed_tokens.weight");
     if (!wte) { NNOPT_ERROR("forward_argmax_greedy(): missing model.embed_tokens.weight"); clReleaseMemObject(final_hidden); return -1; }
 
-    const size_t logits_elems = (size_t)seq_len * (size_t)MODEL_CONFIG::VOCAB_SIZE;
+    const size_t logits_elems = (size_t)MODEL_CONFIG::VOCAB_SIZE;
     auto t_lm_start = clk::now();
     const size_t logits_bytes = logits_elems * sizeof(nnopt_storage_t);
     if (!logits_buf_ || logits_buf_cap_bytes_ < logits_bytes) {
@@ -567,7 +603,7 @@ int32_t Model::forward_argmax_greedy(const std::vector<int32_t>& input_ids, int 
         }
         logits_buf_cap_bytes_ = new_cap;
     }
-    if (!pytorch_linear(queue, seq_len, MODEL_CONFIG::VOCAB_SIZE, MODEL_CONFIG::HIDDEN_SIZE,
+    if (!pytorch_linear(queue, 1, MODEL_CONFIG::VOCAB_SIZE, MODEL_CONFIG::HIDDEN_SIZE,
                         final_hidden, wte, logits_buf_)) {
         NNOPT_ERROR("forward_argmax_greedy(): pytorch_linear lm_head failed");
         clReleaseMemObject(final_hidden); return -1;
@@ -578,7 +614,7 @@ int32_t Model::forward_argmax_greedy(const std::vector<int32_t>& input_ids, int 
 
     // GPU argmax over the LAST row of logits (decode reads only the last token's logits).
     const int vocab = MODEL_CONFIG::VOCAB_SIZE;
-    const int offset_elements = (seq_len - 1) * vocab;
+    const int offset_elements = 0;  // logits_buf_ holds one row
     if (clSetKernelArg(argmax_kernel_, 0, sizeof(cl_mem), &logits_buf_) != CL_SUCCESS ||
         clSetKernelArg(argmax_kernel_, 1, sizeof(cl_mem), &argmax_result_) != CL_SUCCESS ||
         clSetKernelArg(argmax_kernel_, 2, sizeof(int),    &vocab) != CL_SUCCESS ||
@@ -687,6 +723,7 @@ bool Model::forward_argmax_greedy_chained(int start_pos,
         clReleaseMemObject(residual1);
         if (!new_hidden) { NNOPT_ERROR_FMT("chained: shared_mlp failed at layer %d", i); return false; }
         hidden = new_hidden;
+        flush_every(queue, i);
     }
     auto t_layers_end = clk::now();
     g_fw_layers_ms += std::chrono::duration<double, std::milli>(t_layers_end - t_fw_start).count();
@@ -698,7 +735,7 @@ bool Model::forward_argmax_greedy_chained(int start_pos,
     cl_mem wte = weights_.get_buffer("model.embed_tokens.weight");
     if (!wte) { NNOPT_ERROR("chained: missing model.embed_tokens.weight"); clReleaseMemObject(final_hidden); return false; }
 
-    const size_t logits_elems = (size_t)seq_len * (size_t)MODEL_CONFIG::VOCAB_SIZE;
+    const size_t logits_elems = (size_t)MODEL_CONFIG::VOCAB_SIZE;
     auto t_lm_start = clk::now();
     const size_t logits_bytes = logits_elems * sizeof(nnopt_storage_t);
     if (!logits_buf_ || logits_buf_cap_bytes_ < logits_bytes) {
@@ -712,7 +749,7 @@ bool Model::forward_argmax_greedy_chained(int start_pos,
         }
         logits_buf_cap_bytes_ = new_cap;
     }
-    if (!pytorch_linear(queue, seq_len, MODEL_CONFIG::VOCAB_SIZE, MODEL_CONFIG::HIDDEN_SIZE,
+    if (!pytorch_linear(queue, 1, MODEL_CONFIG::VOCAB_SIZE, MODEL_CONFIG::HIDDEN_SIZE,
                         final_hidden, wte, logits_buf_)) {
         NNOPT_ERROR("chained: pytorch_linear lm_head failed");
         clReleaseMemObject(final_hidden); return false;
@@ -904,8 +941,15 @@ std::vector<int32_t> Model::generate(
             }
             (void)pending_token;
         }
-        if (read_events[0]) clReleaseEvent(read_events[0]);
-        if (read_events[1]) clReleaseEvent(read_events[1]);
+        // The step queued after the stop token is still running and will write its
+        // token into host_slots, which lives on this stack frame. Wait for it:
+        // returning early let the driver overwrite whatever used the stack next.
+        for (cl_event& e : read_events) {
+            if (!e) continue;
+            clWaitForEvents(1, &e);
+            clReleaseEvent(e);
+            e = nullptr;
+        }
         // For the eos check below in the non-greedy path's loop, leave
         // next_token at the last decoded value.
         if (!ids.empty()) next_token = ids.back();
