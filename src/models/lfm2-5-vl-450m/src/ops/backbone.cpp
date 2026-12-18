@@ -253,7 +253,9 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
         // Yield the GPU per layer during the heavy multi-second prefill (seq_len>1)
         // so the UI thread doesn't starve → ANR. Skip it on single-token decode
         // steps, which are short and where the per-layer sleep would just add latency.
-        if (seq_len > 1) cl_ctx.yield_for_compositor();
+        // The clFinish also bounds memory: buffers released by a layer are only freed
+        // once the commands using them are done.
+        if (seq_len > 1) { cl_ctx.yield_for_compositor(); clFinish(queue); }
         cl_mem next = nullptr;
         switch (LAYER_KINDS[i]) {
             case 0:  // conv
@@ -438,7 +440,9 @@ cl_mem model_forward_graph_logits_buf(OpenCLContext& cl_ctx,
         // Yield the GPU per layer during the heavy multi-second prefill (seq_len>1)
         // so the UI thread doesn't starve → ANR. Skip it on single-token decode
         // steps, which are short and where the per-layer sleep would just add latency.
-        if (seq_len > 1) cl_ctx.yield_for_compositor();
+        // The clFinish also bounds memory: buffers released by a layer are only freed
+        // once the commands using them are done.
+        if (seq_len > 1) { cl_ctx.yield_for_compositor(); clFinish(queue); }
         cl_mem next = nullptr;
         switch (LAYER_KINDS[i]) {
             case 0: next = op_lfm2_conv_block(cl_ctx, weights, queue, x, seq_len, hidden, i, start_pos); break;
