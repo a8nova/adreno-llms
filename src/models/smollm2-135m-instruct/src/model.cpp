@@ -1,6 +1,7 @@
 // Auto-generated model implementation stub for HuggingFaceTB/SmolLM2-135M-Instruct
 // This will be filled in by the agent after layer implementation.
 
+#include <cstring>
 #include "model.h"
 #include "sampler.h"
 #include "mali.h"
@@ -382,6 +383,26 @@ bool Model::initialize() {
 // Legacy single-arg forward: a thin wrapper over forward(ids, 0). Kept for
 // callers that don't track absolute position. New code should use the
 // two-arg form below.
+// CLBlast's matrix multiply copies its inputs into temporaries that live until the command has run. With
+// all 30 layers of a 275-token prompt queued at once that took over 1.8 GB on a Galaxy A06. Every third
+// layer, wait for the group before the last one: one group is always queued ahead, so the GPU stays busy.
+static void bound_in_flight(cl_command_queue queue, int layer) {
+    static const bool adreno = [queue] {   // there the wait only adds time to each message
+        cl_device_id dev = nullptr;
+        char vendor[128] = {0};
+        clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr);
+        if (dev) clGetDeviceInfo(dev, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr);
+        return std::strstr(vendor, "QUALCOMM") || std::strstr(vendor, "Qualcomm");
+    }();
+    static cl_event previous = nullptr;
+    if (adreno || (layer + 1) % 3 != 0) return;
+    cl_event mark = nullptr;
+    if (clEnqueueMarkerWithWaitList(queue, 0, nullptr, &mark) != CL_SUCCESS) mark = nullptr;
+    clFlush(queue);
+    if (previous) { clWaitForEvents(1, &previous); clReleaseEvent(previous); }
+    previous = mark;
+}
+
 std::vector<float> Model::forward(const std::vector<int32_t>& input_ids) {
     return forward(input_ids, /*start_pos=*/0);
 }
@@ -556,6 +577,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         if (!hidden3) { clReleaseProgram(utils_program); return {}; }
         hidden = hidden3;
         flush_mali(queue, cl_ctx_.device());
+        bound_in_flight(queue, i);
     }
 
     // final norm
