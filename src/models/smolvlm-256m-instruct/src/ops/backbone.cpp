@@ -128,6 +128,7 @@
 #include "team_gemv.h"
 #include "rotary_tables.h"
 
+#include "mali.h"
 #include <CL/cl.h>
 #include <cmath>
 #include <cstdint>
@@ -480,6 +481,9 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
     }
 
     // ── Decoder layers (Llama-style) ──
+    // Mali starts nothing before a flush, so one decode step used to be built
+    // completely on the CPU while the GPU sat idle. Hand it over in pieces.
+    const bool flush_layers = nnopt_is_mali(cl_ctx.device());
     const int num_layers = MODEL_CONFIG::NUM_HIDDEN_LAYERS;
     const int intermediate = MODEL_CONFIG::INTERMEDIATE_SIZE;
     const int num_q = MODEL_CONFIG::NUM_ATTENTION_HEADS;
@@ -581,6 +585,7 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
         clReleaseMemObject(x);
         x = tmp;
         tmp = nullptr;
+        if (flush_layers && (seq_len > 1 || i % 2 == 1)) clFlush(queue);
 
         NNOPT_LAYER_CHECK(layer_name, queue, x, (size_t)seq_len * (size_t)hidden);
 
