@@ -146,6 +146,33 @@ static inline size_t _nnopt_bytes_per_element(const std::string& dtype) {
     return 4;  // float32 default
 }
 
+void Weights::advise_dontneed(size_t offset, size_t nbytes) {
+    // Only safe on a real file-backed mmap — on the malloc fallback MADV_DONTNEED zeroes the pages.
+    if (!mmap_backed_ || mapped_ == nullptr || mapped_ == MAP_FAILED || nbytes == 0) return;
+    const long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return;
+    const size_t page_sz = (size_t)ps;
+    const uintptr_t start = (uintptr_t)mapped_ + offset;
+    const uintptr_t end   = start + nbytes;
+    // Round INWARD: skip partial pages so a tensor whose region overlaps an adjacent tensor's page
+    // doesn't accidentally evict the neighbour.
+    const uintptr_t aligned_start = (start + page_sz - 1) & ~(page_sz - 1);
+    const uintptr_t aligned_end   =  end                   & ~(page_sz - 1);
+    if (aligned_end > aligned_start) {
+        // Best-effort hint; failure is non-fatal (we still hold the cl_mem, and on re-access the
+        // page faults back in from the file).
+        (void)madvise((void*)aligned_start, aligned_end - aligned_start, MADV_DONTNEED);
+    }
+}
+
+void Weights::read_ahead(size_t offset, size_t nbytes) const {
+    if (!mmap_backed_ || mapped_fd_ < 0) return;
+    // In steps: kernels cap a single read-ahead request at a few hundred KB.
+    constexpr size_t kStep = 512 * 1024;
+    for (size_t o = 0; o < nbytes; o += kStep)
+        posix_fadvise(mapped_fd_, (off_t)(offset + o), (off_t)std::min(kStep, nbytes - o), POSIX_FADV_WILLNEED);
+}
+
 Weights::~Weights() {
     if (mapped_ != nullptr && mapped_ != MAP_FAILED) {
         munmap(mapped_, mapped_size_);
@@ -206,8 +233,10 @@ bool Weights::load(const std::string& bin_path, const std::string& meta_path, cl
         std::ifstream bin_file(bin_path, std::ios::binary);
         bin_file.read(reinterpret_cast<char*>(mapped_), mapped_size_);
     } else {
-        // Tensor reads are sparse and order-independent — tell the kernel.
-        madvise(mapped_, mapped_size_, MADV_RANDOM);
+        // Every tensor is copied to the GPU once, so let the kernel read ahead. MADV_RANDOM turned
+        // read-ahead off: with the file not in the page cache the load ran in 4 KB pieces.
+        madvise(mapped_, mapped_size_, MADV_SEQUENTIAL);
+        mmap_backed_ = true;
     }
     NNOPT_CHECKPOINT("weights: mmap complete (resident set will grow on demand)");
 
@@ -279,6 +308,7 @@ cl_mem Weights::get_buffer(const std::string& key, bool optional) {
         return nullptr;
     }
 
+    read_ahead(meta.offset, meta.size_bytes);
     cl_int err;
     meta.buffer = tracked_clCreateBuffer(
         ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
@@ -289,7 +319,11 @@ cl_mem Weights::get_buffer(const std::string& key, bool optional) {
     if (err != CL_SUCCESS) {
         std::cerr << "Failed to create buffer for " << key << " (err=" << err << ")" << std::endl;
         meta.buffer = nullptr;
+        return nullptr;
     }
+    // The GPU has its own copy now, so the file pages need not stay mapped. They stay in the page
+    // cache, and a later host read maps them again.
+    advise_dontneed(meta.offset, meta.size_bytes);
     return meta.buffer;
 }
 
