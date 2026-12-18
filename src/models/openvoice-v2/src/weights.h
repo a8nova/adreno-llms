@@ -42,6 +42,10 @@ public:
     // having to branch on dtype at every call site. Defined in weights.cpp.
     std::vector<float> get_host_vec(const std::string& key) const;
 
+    // The caller is done with get_host_vec(key) for good (it keeps its own copy): unmap the file pages.
+    // Safe if it is read again after all, the pages are then mapped again.
+    void drop_host(const std::string& key) const;
+
     // Returns the per-tensor dtype string from meta.json ("float32",
     // "float16", "bfloat16"). Empty string if key not found.
     std::string get_dtype(const std::string& key) const;
@@ -64,6 +68,10 @@ private:
     uint8_t* mapped_ = nullptr;
     size_t mapped_size_ = 0;
     int mapped_fd_ = -1;
+    bool mapped_is_file_ = false;   // a real file mapping (not the malloc fallback): pages can be dropped
+
+    void read_ahead(size_t offset, size_t size) const;
+    void drop_pages(size_t offset, size_t size) const;
 
     struct TensorMeta {
         size_t offset;

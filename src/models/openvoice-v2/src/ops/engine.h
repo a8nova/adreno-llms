@@ -214,7 +214,9 @@ struct Engine {
                 for(int i=0;i<rest;++i) w[(size_t)s*rest+i]=v[(size_t)s*rest+i]*sc;
             }
         }
-        cl_mem m=alloc_half(w.size()); upload_half(m,w); wcache[base]=m; return m;   // weights fp16
+        cl_mem m=alloc_half(w.size()); upload_half(m,w); wcache[base]=m;   // weights fp16
+        W.drop_host(base+".weight"); W.drop_host(base+".weight_v");        // folded copy is cached, never read again
+        return m;
     }
     cl_mem bias(const std::string& base){
         std::string k=base+".bias"; if(!W.has_tensor(k)) return nullptr;
