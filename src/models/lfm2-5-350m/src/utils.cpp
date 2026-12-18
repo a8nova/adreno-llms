@@ -4,6 +4,7 @@
 #include <map>             // per-kernel work-group gate: one-time warn set
 #include "kernel_profiler.h"
 #include "opencl_context.h"   // build_cached_program_from_queue for the sweep
+#include "gemm_q4.h"
 
 #include <clblast.h>       // clblast::Gemm — used by pytorch_linear (dtype-templated dispatch).
 #include <cstdio>          // snprintf for per-shape profile labels
@@ -753,6 +754,7 @@ bool nnopt_register_int8_weight(cl_mem W_int8, cl_mem scale_fp16, int N, int K) 
     a.W_int8     = W_int8;
     a.scale_root = scale_fp16;
     s_int8_aux[W_int8] = a;
+    nnopt_qgemm_register_i8(W_int8, scale_fp16, N, K);  // batched prefill (gemm_q4.cpp)
     return true;
 }
 
@@ -1087,6 +1089,7 @@ bool nnopt_register_q4_weight(cl_mem W_q4, cl_mem scale_fp16, int N, int K) {
     a.W_q4       = W_q4;
     a.scale_root = scale_fp16;
     s_q4_aux[W_q4] = a;
+    nnopt_qgemm_register_q4(W_q4, scale_fp16, N, K);  // batched prefill (gemm_q4.cpp)
     return true;
 }
 
@@ -2812,6 +2815,16 @@ bool pytorch_linear(cl_command_queue queue,
     // Dtype-templated dispatch: HGemm under fp16, SGemm under fp32. Internal
     // accumulation in CLBlast Hgemm is fp32 (verified — square sanity test).
 #ifdef NNOPT_USE_FP16
+    // M>1 (prefill) on a quantized weight: the batched q4/int8 kernel (gemm_q4.cpp). CLBlast
+    // below would read the packed bytes as fp16 and produce garbage, so never fall through.
+    if (M > 1 && nnopt_qgemm_has(W)) {
+        if (nnopt_qgemm(queue, M, N, K, x, W, out)) {
+            NNOPT_DEBUG_SYNC(queue);
+            return true;
+        }
+        NNOPT_ERROR_FMT("quantized weight N=%d K=%d at M=%d: batched kernel unavailable", N, K, M);
+        return false;
+    }
     // M==1 (decode) hot path: use fp32-accumulation GEMV instead of CLBlast
     // Hgemm. CLBlast Hgemm on Adreno 620 accumulates in native fp16, producing
     // ~3% relative error per call. For K=4608 (MLP projections) this gives

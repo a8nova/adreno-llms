@@ -10,6 +10,7 @@
 #include "debug_utils.h"
 #include "benchmark.h"
 #include "kernel_profiler.h"
+#include "gemm_q4.h"
 #include <iostream>
 #include <string>
 #include <cstring>
@@ -748,6 +749,9 @@ int main(int argc, char* argv[]) {
     //   then system + prompt bytes; use_history=1 ⇒ read prior turns from "history.bin".
     // Reply streams to stdout, ending with a single 0x1E byte; per-reply BENCHMARK lines on stderr.
     if (serve_mode) {
+        // Build + validate the batched quantized prefill kernel now, while the model loads, so the
+        // first request does not pay for it (no-op unless NNOPT_QUANT registered weights).
+        nnopt_qgemm_ready(cl_ctx.queue());
         std::cerr << "SERVE_READY" << std::endl;
         // Cross-request prefix cache: the KV and conv caches persist between requests, so a follow-up
         // whose prompt strictly extends the previous turn only prefills its NEW tokens (warm chat).
