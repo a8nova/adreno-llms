@@ -359,8 +359,13 @@ static bool try_gemv_m1(cl_command_queue queue,
                 NNOPT_DEBUG_SYNC(queue);
                 return true;
             }
-            NNOPT_ERROR_FMT("gemv_m1 image dispatch failed (N=%d K=%d): %d — falling back to buffer kernel",
+            // Mali-G57 refuses the 4864-wide image with -5 every time. Remember that, so the next
+            // tokens go straight to the buffer kernel instead of failing 24 times each.
+            NNOPT_ERROR_FMT("gemv_m1 image dispatch failed (N=%d K=%d): %d — using the buffer kernel for this weight",
                             N, K, err);
+            clReleaseMemObject(img_entry.image);
+            s.w_image_cache.erase(W);
+            s.w_image_skip[W] = 1;
         }
 
         // Tiled path: lm_head and any future weight whose row count exceeds

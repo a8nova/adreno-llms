@@ -65,4 +65,8 @@ private:
     // Persistent single-token input id buffer for decode replay path.
     // 1 × int32. Lazy-allocated on first set_decode_token call.
     cl_mem ids_buf_decode_ = nullptr;
+    // Source of the non-blocking token write: must outlive the command, so not
+    // the caller's stack (see Model::counter_ring_).
+    int32_t token_ring_[16] = {};
+    unsigned token_next_ = 0;
 };

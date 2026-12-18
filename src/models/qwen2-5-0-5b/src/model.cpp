@@ -215,6 +215,7 @@ Model::~Model() {
     }
     if (recordable_q_) clReleaseCommandQueue((cl_command_queue)recordable_q_);
     if (buf_counter_)  clReleaseMemObject(buf_counter_);
+    if (buf_last_hidden_) clReleaseMemObject(buf_last_hidden_);
     if (argmax_partial_)  clReleaseKernel(argmax_partial_);
     if (argmax_finalize_) clReleaseKernel(argmax_finalize_);
     if (argmax_program_)  clReleaseProgram(argmax_program_);
@@ -234,6 +235,23 @@ Model::~Model() {
         if (mlp_[i]) delete mlp_[i];
     }
     if (final_norm_) delete final_norm_;
+}
+
+// Submit queued work every few layers so the GPU starts while the host is still
+// queueing the rest; without it Mali waits for the readback at the end.
+static constexpr int kFlushEveryLayers = 6;
+static inline void flush_every(cl_command_queue queue, int layer) {
+    if ((layer + 1) % kFlushEveryLayers == 0) clFlush(queue);
+}
+
+bool Model::write_counter_(cl_command_queue queue, int start_pos, int seq_k) {
+    int* c = counter_ring_[counter_next_++ % kCounterRing];
+    c[0] = start_pos;
+    c[1] = seq_k;
+    const cl_int err = clEnqueueWriteBuffer(queue, buf_counter_, CL_FALSE, 0,
+                                            2 * sizeof(int), c, 0, nullptr, nullptr);
+    if (err != CL_SUCCESS) NNOPT_ERROR_FMT("counter write failed: %d", (int)err);
+    return err == CL_SUCCESS;
 }
 
 std::vector<float> Model::forward(const std::vector<int32_t>& input_ids) {
@@ -261,10 +279,9 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     NNOPT_LAYER_CHECK("embedding", queue, hidden, (size_t)seq_len * MODEL_CONFIG::HIDDEN_SIZE);
 
     // Write counter so attention kernels see start_pos / seq_k at execution.
-    if (buf_counter_) {
-        const int seq_k_init = start_pos + seq_len;
-        int cdata[2] = { start_pos, seq_k_init };
-        clEnqueueWriteBuffer(queue, buf_counter_, CL_FALSE, 0, 2 * sizeof(int), cdata, 0, nullptr, nullptr);
+    if (buf_counter_ && !write_counter_(queue, start_pos, start_pos + seq_len)) {
+        clReleaseMemObject(hidden);
+        return {};
     }
 
     for (int i = 0; i < MODEL_CONFIG::NUM_HIDDEN_LAYERS; ++i) {
@@ -321,6 +338,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         }
         clReleaseMemObject(mlp_out);
         NNOPT_LAYER_CHECK_FMT("resid_mlp_%d", i, queue, hidden, (size_t)seq_len * MODEL_CONFIG::HIDDEN_SIZE);
+        flush_every(queue, i);
     }
 
     cl_mem norm_f = final_norm_->forward(queue, hidden, seq_len);
@@ -328,24 +346,42 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     if (!norm_f) return {};
     NNOPT_LAYER_CHECK("final_norm", queue, norm_f, (size_t)seq_len * MODEL_CONFIG::HIDDEN_SIZE);
 
-    // lm_head (tied): logits = hidden @ W^T, where W is [vocab, hidden].
-    // Persistent buf_logits_ — saves one clCreateBuffer per forward.
+    // lm_head (tied): logits = hidden @ W^T, where W is [vocab, hidden]. Only the
+    // last row is sampled, so a prompt pays for one row of 151,936 scores, not one
+    // per token.
     cl_int err = CL_SUCCESS;
-    if (!buf_logits_ || seq_len > buf_logits_rows_) {
-        if (buf_logits_) { clReleaseMemObject(buf_logits_); buf_logits_ = nullptr; }
-        const size_t bytes = (size_t)seq_len * MODEL_CONFIG::VOCAB_SIZE * sizeof(nnopt_storage_t);
+    if (seq_len > 1) {
+        const size_t hidden_bytes = (size_t)MODEL_CONFIG::HIDDEN_SIZE * sizeof(nnopt_storage_t);
+        if (!buf_last_hidden_) {
+            buf_last_hidden_ = clCreateBuffer(cl_ctx_.context(), CL_MEM_READ_WRITE, hidden_bytes, nullptr, &err);
+            if (err != CL_SUCCESS || !buf_last_hidden_) {
+                NNOPT_ERROR_FMT("alloc buf_last_hidden_ failed: %d", err);
+                clReleaseMemObject(norm_f);
+                return {};
+            }
+        }
+        err = clEnqueueCopyBuffer(queue, norm_f, buf_last_hidden_, (size_t)(seq_len - 1) * hidden_bytes, 0,
+                                  hidden_bytes, 0, nullptr, nullptr);
+        clReleaseMemObject(norm_f);
+        if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("copy of last hidden row failed: %d", err); return {}; }
+        norm_f = buf_last_hidden_;
+        clRetainMemObject(norm_f);
+    }
+    // Persistent buf_logits_ — saves one clCreateBuffer per forward.
+    if (!buf_logits_) {
+        const size_t bytes = (size_t)MODEL_CONFIG::VOCAB_SIZE * sizeof(nnopt_storage_t);
         buf_logits_ = clCreateBuffer(cl_ctx_.context(), CL_MEM_READ_WRITE, bytes, nullptr, &err);
         if (err != CL_SUCCESS || !buf_logits_) {
             NNOPT_ERROR_FMT("alloc buf_logits_ failed: %d", err);
             clReleaseMemObject(norm_f);
             return {};
         }
-        buf_logits_rows_ = seq_len;
+        buf_logits_rows_ = 1;
     }
     cl_mem logits = buf_logits_;
 
     if (!pytorch_linear(queue,
-                        /*M=*/seq_len,
+                        /*M=*/1,
                         /*N=*/MODEL_CONFIG::VOCAB_SIZE,
                         /*K=*/MODEL_CONFIG::HIDDEN_SIZE,
                         /*A=*/norm_f,
@@ -356,19 +392,18 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     }
     clReleaseMemObject(norm_f);
 
-    NNOPT_LAYER_CHECK("lm_head", queue, logits, (size_t)seq_len * MODEL_CONFIG::VOCAB_SIZE);
+    NNOPT_LAYER_CHECK("lm_head", queue, logits, (size_t)MODEL_CONFIG::VOCAB_SIZE);
 
     // Return last token logits as float vector.
     std::vector<float> out((size_t)MODEL_CONFIG::VOCAB_SIZE);
     const size_t row_bytes = (size_t)MODEL_CONFIG::VOCAB_SIZE * sizeof(nnopt_storage_t);
-    const size_t last_off = (size_t)(seq_len - 1) * row_bytes;
 
 #ifdef NNOPT_USE_FP16
     std::vector<nnopt_storage_t> tmp((size_t)MODEL_CONFIG::VOCAB_SIZE);
-    clEnqueueReadBuffer(queue, logits, CL_TRUE, last_off, row_bytes, tmp.data(), 0, nullptr, nullptr);
+    clEnqueueReadBuffer(queue, logits, CL_TRUE, 0, row_bytes, tmp.data(), 0, nullptr, nullptr);
     for (int i = 0; i < MODEL_CONFIG::VOCAB_SIZE; ++i) out[i] = nnopt_f16_to_f32(tmp[(size_t)i]);
 #else
-    clEnqueueReadBuffer(queue, logits, CL_TRUE, last_off, row_bytes, out.data(), 0, nullptr, nullptr);
+    clEnqueueReadBuffer(queue, logits, CL_TRUE, 0, row_bytes, out.data(), 0, nullptr, nullptr);
 #endif
 
     NNOPT_CHECKPOINT("forward() complete");
@@ -585,11 +620,7 @@ int32_t Model::forward_greedy(const std::vector<int32_t>& input_ids, int start_p
         // execute; replay reads buffer state at replay time).
         if (!embedding_->set_decode_token(live_q, input_ids[0])) return -1;
         // Write counter before capture/live forward.
-        if (buf_counter_) {
-            const int seq_k_val = start_pos + 1;
-            int cdata[2] = { start_pos, seq_k_val };
-            clEnqueueWriteBuffer(live_q, buf_counter_, CL_FALSE, 0, 2 * sizeof(int), cdata, 0, nullptr, nullptr);
-        }
+        if (buf_counter_ && !write_counter_(live_q, start_pos, start_pos + 1)) return -1;
         if (!embedding_->forward_into_decode(queue, buf_decode_hidden_, start_pos)) return -1;
         hidden = buf_decode_hidden_;
     } else {
@@ -734,16 +765,7 @@ bool Model::forward_chained_enqueue(int start_pos) {
     // 1) Update buf_counter_ before the embedding (read by attention's
     // RoPE / KV-write / scores / softmax / attn_out kernels at execution
     // time on this in-order queue).
-    if (buf_counter_) {
-        const int seq_k_val = start_pos + 1;
-        int cdata[2] = { start_pos, seq_k_val };
-        err = clEnqueueWriteBuffer(queue, buf_counter_, CL_FALSE, 0,
-                                    2 * sizeof(int), cdata, 0, nullptr, nullptr);
-        if (err != CL_SUCCESS) {
-            NNOPT_ERROR_FMT("forward_chained_enqueue: counter write failed: %d", (int)err);
-            return false;
-        }
-    }
+    if (buf_counter_ && !write_counter_(queue, start_pos, start_pos + 1)) return false;
 
     // 2) Embedding from device token (argmax_out_buf_ from previous step).
     if (!embedding_->forward_into_decode_from_device_token(
@@ -787,6 +809,7 @@ bool Model::forward_chained_enqueue(int start_pos) {
             }
         }
         clReleaseMemObject(mlp_out);
+        flush_every(queue, i);
     }
 
     // 4) Final norm.

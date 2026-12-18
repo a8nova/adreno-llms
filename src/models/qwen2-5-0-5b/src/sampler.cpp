@@ -45,16 +45,17 @@ int Sampler::sample(std::vector<float>& logits,
     for (auto& l : logits) l /= config_.temperature;
 
     // 4. Build sorted index for top-k / top-p filtering
+    //    and 5. Top-k: keep only the k highest logits. Only those need to be in
+    //    order; sorting the whole vocabulary cost tens of ms per token on a budget CPU.
+    //    Equal scores (common in fp16) go by token id, so the pick is repeatable.
     std::vector<int> indices(logits.size());
     std::iota(indices.begin(), indices.end(), 0);
-    std::sort(indices.begin(), indices.end(),
-              [&](int a, int b) { return logits[a] > logits[b]; });
-
-    // 5. Top-k: keep only the k highest logits
     int keep = static_cast<int>(logits.size());
     if (config_.top_k > 0 && config_.top_k < keep) {
         keep = config_.top_k;
     }
+    std::partial_sort(indices.begin(), indices.begin() + keep, indices.end(),
+                      [&](int a, int b) { return logits[a] != logits[b] ? logits[a] > logits[b] : a < b; });
 
     // 6. Softmax over kept logits
     float max_val = logits[indices[0]];
