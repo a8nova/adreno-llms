@@ -50,4 +50,5 @@ struct Lfm2VlImageProcessorOutput {
 bool lfm2_vl_preprocess_image(
     const std::vector<uint8_t>& rgb_in,  // HWC, channels-last, uint8
     int H_in, int W_in,                  // input dimensions
-    Lfm2VlImageProcessorOutput& out);
+    Lfm2VlImageProcessorOutput& out,
+    bool allow_split = true);            // false = do_image_splitting=False: resize once, at most 256 tokens
