@@ -108,6 +108,15 @@ private:
     // clEnqueueWriteBuffer before each decode step; kernels (rope, kv_write,
     // attn_scores, softmax, attn_out) read from it at execution time.
     cl_mem     buf_counter_  = nullptr;
+    // Host copies of the last few counter values. The write is non-blocking and
+    // Mali reads the host memory only when the command runs, so a stack variable
+    // is gone by then (Adreno copies it at enqueue, which hid the bug). At most
+    // two decode steps are in flight; 16 leaves plenty of room.
+    static constexpr int kCounterRing = 16;
+    int        counter_ring_[kCounterRing][2] = {};
+    unsigned   counter_next_ = 0;
+    bool write_counter_(cl_command_queue queue, int start_pos, int seq_k);
+    cl_mem     buf_last_hidden_ = nullptr;   // last prompt row, input of the output layer
 
     // ── cl_qcom_recordable_queues integration (decode replay path) ──
     // recordable_q_ is created with CL_QUEUE_RECORDABLE_QCOM (bit 30)

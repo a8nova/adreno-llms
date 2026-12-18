@@ -39,8 +39,10 @@ bool Embedding::set_decode_token(cl_command_queue queue, int32_t token_id) {
             return false;
         }
     }
+    int32_t* src = &token_ring_[token_next_++ % 16];
+    *src = token_id;
     err = clEnqueueWriteBuffer(queue, ids_buf_decode_, CL_FALSE, 0,
-                                sizeof(int32_t), &token_id, 0, nullptr, nullptr);
+                                sizeof(int32_t), src, 0, nullptr, nullptr);
     if (err != CL_SUCCESS) {
         NNOPT_ERROR_FMT("Embedding::set_decode_token: write failed: %d", (int)err);
         return false;
