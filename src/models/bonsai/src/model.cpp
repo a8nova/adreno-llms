@@ -238,6 +238,7 @@ int DeviceModel::read_prompt(const int* tokens, int n, int pos0) {
     const int M = mali_fwd_ ? std::min(n, mali_mb_) : 1;
     if (mali_fwd_) mali_forward(tokens, M, pos0, false);
     else       forward(tokens[0], pos0, false);
+    if (!is_mali_) return M;   // Adreno: enqueue everything, as before (the flushes cost it about 10%)
     // Keep two passes in flight: enough that the GPU never waits for the host, few enough that
     // Stop, the progress lines and the measured time follow the GPU and not the enqueueing.
     cl_event done = nullptr;
