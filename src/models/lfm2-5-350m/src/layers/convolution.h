@@ -18,6 +18,10 @@ public:
   // Returns: [seq, hidden]
   cl_mem forward(cl_command_queue queue, cl_mem hidden_states, int seq_len, int start_pos);
 
+  // Zero the persistent conv state, as at creation. Called before a full prefill (start_pos 0) so
+  // a new conversation does not convolve its first tokens with the previous request's tail.
+  bool reset_state(cl_command_queue queue);
+
 private:
   OpenCLContext& cl_ctx_;
   Weights& weights_;

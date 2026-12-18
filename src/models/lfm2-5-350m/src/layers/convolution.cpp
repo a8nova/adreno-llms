@@ -180,6 +180,17 @@ bool Convolution::initialize() {
   return true;
 }
 
+bool Convolution::reset_state(cl_command_queue queue) {
+  const int state_len = std::max(0, l_cache_ - 1);
+  if (!conv_state_ || state_len <= 0) return true;
+  const size_t n = (size_t)hidden_size_ * (size_t)state_len;
+  std::vector<nnopt_storage_t> zeros(n);  // a few KB; blocking write, the queue is idle between requests
+  cl_int err = clEnqueueWriteBuffer(queue, conv_state_, CL_TRUE, 0, n * sizeof(nnopt_storage_t), zeros.data(),
+                                    0, nullptr, nullptr);
+  if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("Convolution[%d]: reset conv_state failed: %d", layer_idx_, (int)err); return false; }
+  return true;
+}
+
 cl_mem Convolution::forward(cl_command_queue queue, cl_mem hidden_states, int seq_len, int start_pos) {
   if (!hidden_states) return nullptr;
   if (seq_len <= 0) return nullptr;
