@@ -110,6 +110,10 @@ class DeviceModel {
         const uint8_t* down_host = nullptr; // ffn_down original Q1 (hybrid CPU rows)
     };
 
+    // {pos, pos + 1} for every position, alive as long as the model. The counter write is
+    // non-blocking, so its source must still hold the same values when the GPU gets to it.
+    std::vector<int> ctr_;
+
     void build_programs(const std::string& kdir);
     cl_mem make_bits_image(cl_mem buf, size_t texels);
     cl_mem upload(const void* p, size_t n, const char* what);

@@ -38,6 +38,8 @@ DeviceModel::DeviceModel(const Nnb& nnb, OpenCLContext& ocl, const std::string& 
     choose_context();
     make_scratch();
     make_rope_tables();
+    ctr_.resize((size_t)CTX_CAP + 1);
+    for (int i = 0; i <= CTX_CAP; ++i) ctr_[i] = i;
     prof_.on = getenv("BONSAI_PROF") != nullptr;
     prof_.q = ocl_.queue();
     attn2_.init(ocl_.context(), ocl_.device(), ES, m_.heads, m_.head_dim, CTX_CAP);
@@ -88,8 +90,10 @@ int DeviceModel::forward(int token, int pos, bool want_logits) {
     const int H = m_.hidden, NH = m_.heads, KH = m_.kv_heads,
               D = m_.head_dim, FF = m_.ffn;
     cl_command_queue q = ocl_.queue();
-    int ctr[2] = {pos, pos + 1};
-    CLCHECK(clEnqueueWriteBuffer(q, counter_, CL_FALSE, 0, 8, ctr, 0,
+    // From ctr_, not a local: Mali copies the source when the write EXECUTES, long after this
+    // function has returned. With a local every token ran at a garbage position (gibberish, or a
+    // GPU fault reported as CL -14 at the next read). Adreno copies it at enqueue.
+    CLCHECK(clEnqueueWriteBuffer(q, counter_, CL_FALSE, 0, 8, &ctr_[pos], 0,
                                  nullptr, nullptr), "counter");
     prof_.begin();
     if (token >= 0) run_gather(tok_embd_, x_, token, H);
@@ -165,10 +169,10 @@ void DeviceModel::prefill(const int* tokens, int M, int pos0) {
     const int H = m_.hidden, NH = m_.heads, KH = m_.kv_heads,
               D = m_.head_dim, FF = m_.ffn;
     cl_command_queue q = ocl_.queue();
-    int ctr[2] = {pos0, pos0 + M};
-    CLCHECK(clEnqueueWriteBuffer(q, counter_, CL_FALSE, 0, 8, ctr, 0,
+    int ctr[2] = {pos0, pos0 + M};   // a local, so this write must finish before we return
+    CLCHECK(clEnqueueWriteBuffer(q, counter_, CL_TRUE, 0, 8, ctr, 0,
                                  nullptr, nullptr), "p.counter");
-    CLCHECK(clEnqueueWriteBuffer(q, tokbuf_, CL_FALSE, 0, M * 4, tokens,
+    CLCHECK(clEnqueueWriteBuffer(q, tokbuf_, CL_TRUE, 0, M * 4, tokens,
                                  0, nullptr, nullptr), "p.toks");
     run_gather_b(tok_embd_, xp_, M, H);
     for (int L = 0; L < m_.layers; ++L) {
