@@ -39,12 +39,17 @@ void mali_add_rms(__global float* restrict x, __global const float* restrict add
 //   heads [NH, NH+KH)  append k and the matching v to the fp16 cache at row pos0 + m.
 // qkv is [M][(NH + 2 KH) D]. head_dim is 128 (checked on the host).
 #define HD4 32
+// Both caches are [kv head][rows][D] in fp16, so a head's rows are contiguous. Within a head, V is
+// plain (t, d), because mali_attn_out spreads d over the lanes. K is stored 16 rows at a time with d
+// outermost, because mali_scores spreads the rows over the lanes: the 16 lanes that run together then
+// read 128 neighbouring bytes instead of 16 different cache lines.
+#define KAT(t, d) (((size_t)((t) >> 4) * HD4 + (d)) * 16 + ((t) & 15))
 __kernel __attribute__((reqd_work_group_size(HD4, 1, 1)))
 void mali_qk_append(__global float* restrict qkv, __global const float* restrict qw,
                     __global const float* restrict kw, __global const float* restrict cs,
                     __global const float* restrict sn, __global half* restrict kc,
                     __global half* restrict vc, const int NH, const int KH, const float eps,
-                    const int pos0) {
+                    const int pos0, const int rows) {
     const int g = (int)get_group_id(0), l = (int)get_local_id(0);
     const int H = NH + KH, m = g / H, h = g % H, D = HD4 * 4;
     const size_t row = (size_t)m * (NH + 2 * KH) * D;
@@ -66,64 +71,119 @@ void mali_qk_append(__global float* restrict qkv, __global const float* restrict
     if (h < NH) {
         vstore4(o, l, p);
     } else {
-        const size_t dst = ((size_t)(pos0 + m) * KH + (h - NH)) * HD4 + l;
-        vstore_half4(o, dst, kc);
-        vstore_half4(vload4(l, p + KH * D), dst, vc);
+        const size_t t = pos0 + m, head = (size_t)(h - NH) * rows * HD4;
+        vstore_half4(o, head + KAT(t, l), kc);
+        vstore_half4(vload4(l, p + KH * D), head + t * HD4 + l, vc);
     }
 }
 
-// One work-group per (token, head): q.k / sqrt(D) over the rows this token may see
+// GR = query heads per key/value head. The heads of one group are worked on together, so the cache
+// rows, which are too big for the GPU's own cache, are read from memory once and not GR times. In a
+// long chat those reads are most of the attention time.
+#ifndef GR
+#define GR 2
+#endif
+
+#define SWG 128   // lanes per head group in mali_scores
+#define CH 4      // blocks of rows worked on at once in mali_attn_out
+
+static inline float lmax(__local const float* p, const int n) {
+    float4 r = vload4(0, p);
+    for (int i = 1; i < n / 4; ++i) r = fmax(r, vload4(i, p));
+    return fmax(fmax(r.x, r.y), fmax(r.z, r.w));
+}
+static inline float lsum(__local const float* p, const int n) {
+    float4 r = vload4(0, p);
+    for (int i = 1; i < n / 4; ++i) r += vload4(i, p);
+    return r.x + r.y + r.z + r.w;
+}
+
+// One work-group per (token, kv head): q.k / sqrt(D) over the rows this token may see
 // (0 .. pos0+m), then softmax. scores[m][h][smax].
-#define SWG 64
 __kernel __attribute__((reqd_work_group_size(SWG, 1, 1)))
 void mali_scores(__global const float* restrict qkv, __global const half* restrict kc,
                  __global float* restrict scores, const int NH, const int KH, const int pos0,
-                 const int smax, const float scale) {
+                 const int smax, const float scale, const int rows) {
     const int g = (int)get_group_id(0), l = (int)get_local_id(0);
-    const int m = g / NH, h = g % NH, S = pos0 + m + 1, kvh = h / (NH / KH);
-    __global const float* q = qkv + ((size_t)m * (NH + 2 * KH) + h) * (HD4 * 4);
-    __global float* sc = scores + ((size_t)m * NH + h) * smax;
+    const int m = g / KH, kvh = g % KH, S = pos0 + m + 1;
+    __global const float4* q = (__global const float4*)(qkv + ((size_t)m * (NH + 2 * KH) + kvh * GR) * (HD4 * 4));
+    __global float* sc = scores + ((size_t)m * NH + kvh * GR) * smax;
     __local float part[SWG];
-    float mx = -3.402823466e+38f;
+    __global const half4* k = (__global const half4*)kc + (size_t)kvh * rows * HD4;
+    float mx[GR];
+    for (int i = 0; i < GR; ++i) mx[i] = -3.402823466e+38f;
     for (int t = l; t < S; t += SWG) {
-        const size_t kb = ((size_t)t * KH + kvh) * HD4;
-        float4 acc = (float4)(0.0f);
-        #pragma unroll 4
-        for (int d = 0; d < HD4; ++d) acc += vload4(d, q) * vload_half4(kb + d, kc);
-        const float v = (acc.x + acc.y + acc.z + acc.w) * scale;
-        sc[t] = v;
-        mx = fmax(mx, v);
+        __global const half4* k0 = k + KAT(t, 0);
+        float4 acc[GR];
+        for (int i = 0; i < GR; ++i) acc[i] = (float4)(0.0f);
+        #pragma unroll 2
+        for (int d = 0; d < HD4; ++d) {
+            const float4 a = convert_float4(k0[d * 16]);
+            #pragma unroll
+            for (int i = 0; i < GR; ++i) acc[i] += q[i * HD4 + d] * a;
+        }
+        #pragma unroll
+        for (int i = 0; i < GR; ++i) {
+            const float v = (acc[i].x + acc[i].y + acc[i].z + acc[i].w) * scale;
+            sc[(size_t)i * smax + t] = v;
+            mx[i] = fmax(mx[i], v);
+        }
     }
-    part[l] = mx;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float16 r = fmax(fmax(vload16(0, part), vload16(1, part)), fmax(vload16(2, part), vload16(3, part)));
-    float8 r8 = fmax(r.lo, r.hi);
-    float4 r4 = fmax(r8.lo, r8.hi);
-    mx = fmax(fmax(r4.x, r4.y), fmax(r4.z, r4.w));
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float sum = 0.0f;
-    for (int t = l; t < S; t += SWG) { const float e = exp(sc[t] - mx); sc[t] = e; sum += e; }
-    part[l] = sum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    r = vload16(0, part) + vload16(1, part) + vload16(2, part) + vload16(3, part);
-    r8 = r.lo + r.hi;
-    r4 = r8.lo + r8.hi;
-    const float inv = 1.0f / (r4.x + r4.y + r4.z + r4.w);
-    for (int t = l; t < S; t += SWG) sc[t] *= inv;
+    for (int i = 0; i < GR; ++i) {
+        __global float* si = sc + (size_t)i * smax;
+        part[l] = mx[i];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const float top = lmax(part, SWG);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float sum = 0.0f;
+        for (int r = l; r < S; r += SWG) { const float e = exp(si[r] - top); si[r] = e; sum += e; }
+        part[l] = sum;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const float inv = 1.0f / lsum(part, SWG);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int r = l; r < S; r += SWG) si[r] *= inv;
+    }
 }
 
-// Attention output [M][NH D]: lane d of group (m, h) owns 4 of the head's 128 values.
-__kernel __attribute__((reqd_work_group_size(HD4, 1, 1)))
+// Attention output [M][NH D]. One work-group per (token, kv head): lane (c, d) sums 4 of the 128
+// values of its GR heads over every CH-th block of 4 rows, then the CH parts are added up. With one
+// part the GPU mostly waited for memory.
+__kernel __attribute__((reqd_work_group_size(HD4 * CH, 1, 1)))
 void mali_attn_out(__global const float* restrict scores, __global const half* restrict vc,
                        __global float* restrict out, const int NH, const int KH, const int pos0,
-                       const int smax) {
-    const int g = (int)get_group_id(0), d = (int)get_local_id(0);
-    const int m = g / NH, h = g % NH, S = pos0 + m + 1, kvh = h / (NH / KH);
-    __global const float* sc = scores + ((size_t)m * NH + h) * smax;
-    float4 acc = (float4)(0.0f);
-    #pragma unroll 4
-    for (int t = 0; t < S; ++t) acc += sc[t] * vload_half4(((size_t)t * KH + kvh) * HD4 + d, vc);
-    vstore4(acc, ((size_t)m * NH + h) * HD4 + d, out);
+                       const int smax, const int rows) {
+    const int g = (int)get_group_id(0), l = (int)get_local_id(0), d = l % HD4, c = l / HD4;
+    const int m = g / KH, kvh = g % KH, S = pos0 + m + 1;
+    __global const float* sc = scores + ((size_t)m * NH + kvh * GR) * smax;
+    __local float4 part[GR][CH][HD4];
+    float4 acc[GR];
+    for (int i = 0; i < GR; ++i) acc[i] = (float4)(0.0f);
+    __global const half4* vb = (__global const half4*)vc + (size_t)kvh * rows * HD4 + d;
+    int t = 4 * c;
+    for (; t + 4 <= S; t += 4 * CH) {
+        __global const half4* v = vb + (size_t)t * HD4;
+        const float4 v0 = convert_float4(v[0]), v1 = convert_float4(v[HD4]);
+        const float4 v2 = convert_float4(v[2 * HD4]), v3 = convert_float4(v[3 * HD4]);
+        #pragma unroll
+        for (int i = 0; i < GR; ++i) {
+            const float4 w = vload4(0, sc + (size_t)i * smax + t);
+            acc[i] = acc[i] + w.x * v0 + w.y * v1 + w.z * v2 + w.w * v3;
+        }
+    }
+    for (; t < S; ++t) {   // the last, incomplete block: only one part has it (t + 4 > S)
+        const float4 x = convert_float4(vb[(size_t)t * HD4]);
+        #pragma unroll
+        for (int i = 0; i < GR; ++i) acc[i] += sc[(size_t)i * smax + t] * x;
+    }
+    #pragma unroll
+    for (int i = 0; i < GR; ++i) part[i][c][d] = acc[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (c == 0)
+        for (int i = 0; i < GR; ++i) {
+            float4 r = part[i][0][d];
+            for (int j = 1; j < CH; ++j) r += part[i][j][d];
+            vstore4(r, ((size_t)m * NH + kvh * GR + i) * HD4 + d, out);
+        }
 }
 
 // out[M][FF] = silu(gate) * up;  gu = [M][2 FF].
