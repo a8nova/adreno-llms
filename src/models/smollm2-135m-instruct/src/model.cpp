@@ -95,6 +95,7 @@ static void flush_mali(cl_command_queue queue, cl_device_id dev) {
 
 int32_t Model::forward_decode_greedy(int32_t token_id, int start_pos) {
     cl_command_queue queue = cl_ctx_.queue();
+    team_gemv::Ctx::get(cl_ctx_).select(start_pos);
     cl_context ctx = cl_ctx_.context();
     cl_int err = CL_SUCCESS;
 
@@ -327,6 +328,19 @@ bool Model::initialize() {
     }
     NNOPT_CHECKPOINT("RoPE tables prewarmed for all layers");
 
+    if (team_gemv::Ctx::get(cl_ctx_).needs_choice()) {
+        // Mali: time the decode paths on this phone and keep the fastest. The rows
+        // this writes to the KV cache are overwritten by the first prompt.
+        auto& tg = team_gemv::Ctx::get(cl_ctx_);
+        const auto choice = decode_choice::pick(cl_ctx_.device(), team_gemv::Ctx::kPaths, [&](int p, int pos) {
+            tg.set_path(p);
+            return forward_decode_greedy(1, pos) >= 0;
+        });
+        tg.set_path(choice.path);
+        tg.prebuild();
+        tg.choose(choice);
+    }
+
     // ── cl_qcom_recordable_queues setup (opt-in via NNOPT_RECORD=1).
     if (const char* r = std::getenv("NNOPT_RECORD"); r && r[0] == '1') {
         if (!cl_ctx_.has_recordable_queues()) {
@@ -435,6 +449,8 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         return {};
     }
 
+    team_gemv::Ctx::get(cl_ctx_).select(start_pos + seq_len - 1);
+
     // Dispatch single-token decode to the fast path (GEMV, not GEMM).
     if (seq_len == 1 && start_pos > 0) return forward_decode(input_ids[0], start_pos);
 
@@ -446,7 +462,10 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     // (CLBlast HGemm) runs ~1 token/s on a GE8320, while a decode step is
     // ~0.2 s -- and prompt tokens before the last skip lm_head entirely.
     const char* q = std::getenv("NNOPT_QUANT");
-    if ((q && std::string(q) == "int8") || team_gemv::Ctx::get(cl_ctx_).enabled()) {
+    if ((q && std::string(q) == "int8") ||
+        (team_gemv::Ctx::get(cl_ctx_).enabled() && !nnopt_textures_allowed(cl_ctx_.device()))) {
+        // (Mali also runs team decode steps, but there the batched prefill is
+        // several times faster: 88 against 19 tokens/s on a Galaxy A16.)
         const auto t_pf = std::chrono::steady_clock::now();
         std::vector<float> last_logits;
         for (int i = 0; i < seq_len; ++i) {
@@ -678,7 +697,11 @@ std::vector<float> Model::forward_decode(int32_t token_id, int start_pos, bool w
             logit = clCreateBuffer(cl_ctx_.context(), CL_MEM_READ_WRITE, (size_t)V * 2, nullptr, &e);
             raw.resize((size_t)V);
         }
-        clEnqueueWriteBuffer(queue, ids, CL_FALSE, 0, 4, &token_id, 0, nullptr, nullptr);
+        // Fill, not a non-blocking write: token_id is a parameter of this call, and
+        // prompt tokens return before anything waits, so a driver that copies late
+        // would read a dead slot. The fill takes its value right here, without a wait.
+        if (clEnqueueFillBuffer(queue, ids, &token_id, 4, 0, 4, 0, nullptr, nullptr) != CL_SUCCESS)
+            return {};
         {
             cl_kernel ke = tg.embed_kernel();
             const int n = 1;

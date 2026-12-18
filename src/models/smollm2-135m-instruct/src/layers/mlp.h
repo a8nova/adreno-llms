@@ -23,7 +23,7 @@ public:
     // As Attention::enable_fused_input_norm, for the post-attention RMSNorm
     // folded into the gate_up GEMV.
     bool enable_fused_input_norm(cl_mem gamma);
-    bool fuses_input_norm() const { return fused_norm_gamma_ != nullptr; }
+    bool fuses_input_norm() const;
 
 private:
     OpenCLContext& cl_ctx_;

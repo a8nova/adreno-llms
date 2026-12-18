@@ -359,7 +359,7 @@ cl_mem LmHead::forward(cl_command_queue queue, cl_mem hidden, int M) {
         return out;
     }
 
-    if (M == 1 && img_path_ready_ && gemv_k576_no4_img_) {
+    if (M == 1 && img_path_ready_ && gemv_k576_no4_img_ && !team_gemv::Ctx::get(cl_ctx_).enabled()) {
         // ── Image-backed decode fast path ──
         // Single-image: one dispatch over the whole V×H weight as one image.
         // Tiled: dispatch per tile, writing to a sub-buffer of `out` covering

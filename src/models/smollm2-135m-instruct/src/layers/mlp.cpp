@@ -289,11 +289,15 @@ cl_mem Mlp::forward(cl_command_queue queue, cl_mem input, int seq_len) {
 // Replaces 2 CLBlast gate/up GEMMs + silu_mul + CLBlast down GEMM + element_add
 // with 2 custom GEMV kernel dispatches. Updates residual in-place.
 bool Mlp::enable_fused_input_norm(cl_mem gamma) {
-    if (quantized_ || !gamma || !team_gemv::Ctx::get(cl_ctx_).fuse_norm() ||
-        nnopt_textures_allowed(cl_ctx_.device()))   // image paths would see un-normed x
-        return false;
+    if (quantized_ || !gamma) return false;
     fused_norm_gamma_ = gamma;
-    return true;
+    return fuses_input_norm();
+}
+
+// Only the team path applies the RMSNorm itself; the image kernels expect a
+// normed x.
+bool Mlp::fuses_input_norm() const {
+    return fused_norm_gamma_ && team_gemv::Ctx::get(cl_ctx_).fuse_norm();
 }
 
 bool Mlp::forward_decode_into_residual(cl_command_queue queue, cl_mem x, cl_mem residual) {
@@ -321,7 +325,7 @@ bool Mlp::forward_decode_into_residual(cl_command_queue queue, cl_mem x, cl_mem 
         size_t lws = WG;
         err = nnopt_prof::enqueue(queue, gu, 1, nullptr, &gws, &lws, 0, nullptr, nullptr);
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("gate_up_silu_int8 failed: %d", err); return false; }
-    } else if (gate_up_img_ready_ && fused_gate_up_silu_m1_v4_img_) {
+    } else if (gate_up_img_ready_ && fused_gate_up_silu_m1_v4_img_ && !team_gemv::Ctx::get(cl_ctx_).enabled()) {
         cl_kernel gu = fused_gate_up_silu_m1_v4_img_;
         if (!set_arg_checked(gu, 0, sizeof(cl_mem), &x,           "x"))         return false;
         if (!set_arg_checked(gu, 1, sizeof(cl_mem), &w_gate_img_, "Wg_img"))    return false;
@@ -335,7 +339,7 @@ bool Mlp::forward_decode_into_residual(cl_command_queue queue, cl_mem x, cl_mem 
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("fused_gate_up_silu_m1_v4_img failed: %d", err); return false; }
     } else if (!quantized_ && team_gemv::Ctx::get(cl_ctx_).enabled()) {
         if (!team_gemv::Ctx::get(cl_ctx_).swiglu(queue, x, w_gate_, w_up_, act, I, H, nullptr,
-                                                 fused_norm_gamma_,
+                                                 fuses_input_norm() ? fused_norm_gamma_ : nullptr,
                                                  (float)MODEL_CONFIG::RMS_NORM_EPS))
             return false;
     } else {
@@ -366,7 +370,7 @@ bool Mlp::forward_decode_into_residual(cl_command_queue queue, cl_mem x, cl_mem 
         size_t lws = WG;
         err = nnopt_prof::enqueue(queue, d, 1, nullptr, &gws, &lws, 0, nullptr, nullptr);
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("down_residual_int8 failed: %d", err); return false; }
-    } else if (down_img_ready_ && fused_down_no4_img_) {
+    } else if (down_img_ready_ && fused_down_no4_img_ && !team_gemv::Ctx::get(cl_ctx_).enabled()) {
         if (!set_arg_checked(fused_down_no4_img_, 0, sizeof(cl_mem), &act,         "mlp_in"))   return false;
         if (!set_arg_checked(fused_down_no4_img_, 1, sizeof(cl_mem), &w_down_img_, "Wd_img"))   return false;
         if (!set_arg_checked(fused_down_no4_img_, 2, sizeof(cl_mem), &residual,    "residual")) return false;
