@@ -447,6 +447,11 @@ cl_program OpenCLContext::build_program(const std::string& source, const std::st
 }
 
 cl_program OpenCLContext::build_program_from_file(const std::string& path, const std::string& options) {
+    // Register what we build, so get_program() finds it next time. Every caller
+    // does "get, else build"; without this the same few programs were loaded and
+    // leaked again for each conv (over 100 times per utterance).
+    if (cl_program cached = get_program(path)) return cached;
+
     std::ifstream file(path);
     if (!file.is_open()) {
         NNOPT_ERROR_FMT("Failed to open kernel file: %s", path.c_str());
@@ -458,6 +463,8 @@ cl_program OpenCLContext::build_program_from_file(const std::string& path, const
     cl_program prog = build_program(buffer.str(), options);
     if (!prog) {
         NNOPT_ERROR_FMT("OpenCL kernel compilation FAILED for: %s (file opened OK, but clBuildProgram returned error)", path.c_str());
+    } else {
+        program_cache_.push_back(ProgramEntry{path, prog});
     }
     return prog;
 }
@@ -466,9 +473,7 @@ bool OpenCLContext::ensure_program_from_file(const std::string& path, const std:
     for (const auto& e : program_cache_) {
         if (e.path == path) return e.program != nullptr;
     }
-    cl_program p = build_program_from_file(path, options);
-    program_cache_.push_back(ProgramEntry{path, p});
-    return p != nullptr;
+    return build_program_from_file(path, options) != nullptr;
 }
 
 cl_program OpenCLContext::get_program(const std::string& path) const {
