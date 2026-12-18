@@ -206,8 +206,11 @@ bool Weights::load(const std::string& bin_path, const std::string& meta_path, cl
         std::ifstream bin_file(bin_path, std::ios::binary);
         bin_file.read(reinterpret_cast<char*>(mapped_), mapped_size_);
     } else {
-        // Tensor reads are sparse and order-independent — tell the kernel.
-        madvise(mapped_, mapped_size_, MADV_RANDOM);
+        // Every tensor is read front to back, so let the kernel read ahead. The old MADV_RANDOM
+        // switched read-ahead off: with the file not in the page cache (first start of the day, after
+        // an update, after other apps used the memory) it was read in 4 KB pieces, at about 20 MB/s.
+        mapped_is_file_ = true;
+        madvise(mapped_, mapped_size_, MADV_SEQUENTIAL);
     }
     NNOPT_CHECKPOINT("weights: mmap complete (resident set will grow on demand)");
 
@@ -424,6 +427,7 @@ cl_mem Weights::get_buffer(const std::string& key, bool optional) {
     }
 
     cl_int err;
+    read_ahead(meta.offset, meta.size_bytes);
     meta.buffer = tracked_clCreateBuffer(
         ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
         meta.size_bytes,
@@ -455,7 +459,25 @@ cl_mem Weights::get_buffer(const std::string& key, bool optional) {
         _nnopt_roundtrip_verified_once = true;
     }
 
+    // The GPU has its own copy now. Keeping the file pages mapped would count the tensor a second time
+    // in this process's memory. They stay in the page cache, and a later host read maps them again.
+    drop_pages(meta.offset, meta.size_bytes);
     return meta.buffer;
+}
+
+void Weights::read_ahead(size_t offset, size_t size) const {
+    if (!mapped_is_file_) return;
+    // In steps: kernels cap a single read-ahead request at a few hundred KB.
+    constexpr size_t kStep = 512 * 1024;
+    for (size_t o = 0; o < size; o += kStep)
+        posix_fadvise(mapped_fd_, (off_t)(offset + o), (off_t)std::min(kStep, size - o), POSIX_FADV_WILLNEED);
+}
+
+void Weights::drop_pages(size_t offset, size_t size) const {
+    if (!mapped_is_file_) return;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t a = (offset + page - 1) / page * page, b = (offset + size) / page * page;  // whole pages only
+    if (b > a) madvise(mapped_ + a, b - a, MADV_DONTNEED);
 }
 
 const float* Weights::get_host(const std::string& key) const {
