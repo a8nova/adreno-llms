@@ -167,6 +167,18 @@ bool Model::initialize() {
   // PowerVR team path: compile its programs at load, not on the first token.
   {
     auto& tg = team_gemv::Ctx::get(cl_ctx_.queue());
+    if (tg.needs_choice()) {
+      // Mali: image kernels (path 0) or team kernels (path 1), whichever this
+      // phone runs faster. The rows this writes to the KV cache are overwritten
+      // by the first prompt.
+      const auto choice = decode_choice::pick(cl_ctx_.device(), 2, [&](int p, int pos) {
+        tg.set_enabled(p == 1);
+        if (p == 1 && !tg.enabled()) return false;
+        return !model_forward_graph(cl_ctx_, weights_, std::vector<int32_t>{1}, pos).empty();
+      });
+      tg.set_enabled(choice.path == 1);
+      tg.choose(choice);
+    }
     if (tg.enabled()) {
       using namespace MODEL_CONFIG;
       tg.maybe_sweep(cl_ctx_.queue(), HIDDEN_SIZE, INTERMEDIATE_SIZE, NUM_ATTENTION_HEADS * HEAD_DIM,
@@ -190,6 +202,7 @@ void Model::reset_conversation() {
 
 std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int start_pos) {
   NNOPT_CHECKPOINT("Model::forward() — graph mode (delegating to model_forward_graph)");
+  team_gemv::Ctx::get(cl_ctx_.queue()).select(start_pos + (int)input_ids.size() - 1);
   // PowerVR team-GEMV devices: a text-only prompt runs as M=1 decode steps.
   // There the batched prefill (CLBlast HGemm + prefill attention) manages ~1
   // token/s on a GE8320, while a decode step is a fraction of a second. Image
@@ -198,7 +211,9 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     const char* e = std::getenv("NNOPT_TEAM_PREFILL");   // =0: keep batched prefill
     return !(e && e[0] == '0');
   }();
+  // (Mali keeps the batched prefill: it is the faster one there.)
   if (per_token && input_ids.size() > 1 && team_gemv::Ctx::get(cl_ctx_.queue()).enabled() &&
+      !nnopt_is_mali(cl_ctx_.device()) &&
       std::find(input_ids.begin(), input_ids.end(), MODEL_CONFIG::IMAGE_TOKEN_ID) ==
           input_ids.end()) {
     std::vector<float> logits;

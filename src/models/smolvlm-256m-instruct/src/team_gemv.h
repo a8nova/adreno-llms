@@ -3,8 +3,10 @@
 // keyed on the command queue because SmolVLM's GEMV entry points (utils.cpp)
 // only receive a queue.
 //
-// On by default exactly where texture_policy.h denies textures (PowerVR Rogue),
-// i.e. where decode would otherwise use the buffer GEMVs / CLBlast at M=1.
+// On by default where texture_policy.h denies textures (PowerVR Rogue), i.e.
+// where decode would otherwise use the buffer GEMVs / CLBlast at M=1. On Mali the
+// image path and this path are timed on the phone and the faster one is used
+// (decode_choice.h). Adreno keeps the image path.
 //
 //   NNOPT_TEAM_GEMV=1   force on (exercise the path on Adreno)
 //   NNOPT_TEAM_GEMV=0   force off
@@ -25,6 +27,7 @@
 #include <tuple>
 #include <vector>
 
+#include "decode_choice.h"
 #include "opencl_context.h"
 #include "texture_policy.h"
 
@@ -62,6 +65,12 @@ class Ctx {
     static Ctx& get(cl_command_queue q) { static Ctx c(q); return c; }
 
     bool enabled() const { return enabled_; }
+    // Mali with no NNOPT_TEAM_GEMV override: measure, then set_enabled().
+    bool needs_choice() const { return candidate_; }
+    void set_enabled(bool on) { enabled_ = on && !src_.empty(); }
+    void choose(const decode_choice::Choice& c) { choice_ = c; chosen_ = true; }
+    // Call before a step that ends at position pos.
+    void select(int pos) { if (chosen_) set_enabled(choice_.at(pos) == 1); }
     // Fold the decoder layer's input RMSNorm into the QKV GEMV.
     // NNOPT_TEAM_FUSE_NORM=0 disables.
     bool fuse_norm() const {
@@ -192,20 +201,28 @@ class Ctx {
         const char* e = std::getenv("NNOPT_TEAM_GEMV");
         if (e && e[0] == '1') enabled_ = true;
         else if (e && e[0] == '0') enabled_ = false;
-        else enabled_ = !nnopt_textures_allowed(dev_);
+        else if (!nnopt_textures_allowed(dev_)) enabled_ = true;
+        else candidate_ = nnopt_is_mali(dev_);
 #endif
+        if (nnopt_is_mali(dev_)) {
+            // Sweeps on Mali-G57 MC2 (Galaxy A16) and Mali-G52 MC2 (Galaxy A06):
+            // within 10 % of the best geometry for every shape on both.
+            geo(QKV) = geo(OPROJ) = geo(GATEUP) = {64, 8, 2, 1};
+            geo(DOWN) = {64, 16, 2, 1};
+            geo(LMHEAD) = {64, 8, 2, 1, 0, 2};
+        }
         if (const char* m = std::getenv("NNOPT_TEAM_MODE"))
             for (int s = 0; s < NUM_SHAPES; ++s) geo((Shape)s).mode = std::atoi(m);
         if (const char* xl = std::getenv("NNOPT_TEAM_XL"))     // test hook: stage x in __local
             for (int s = 0; s < NUM_SHAPES; ++s) geo((Shape)s).xl = std::atoi(xl);
-        if (enabled_) {
+        if (enabled_ || candidate_) {
             std::ifstream f("kernels/gemv_team.cl");
             std::stringstream ss; ss << f.rdbuf();
             src_ = ss.str();
             if (src_.empty()) {
                 std::fprintf(stderr, "NNOPT_TEAM: kernels/gemv_team.cl missing — team GEMVs OFF\n");
-                enabled_ = false;
-            } else {
+                enabled_ = candidate_ = false;
+            } else if (enabled_) {
                 std::fprintf(stderr, "NNOPT_TEAM: fp16 team GEMVs ON (kernels/gemv_team.cl)\n");
             }
         }
@@ -334,7 +351,8 @@ class Ctx {
     cl_kernel attn_rope_ = nullptr, embed_ = nullptr, rms_row_ = nullptr;
     cl_context ctx_ = nullptr;
     cl_device_id dev_ = nullptr;
-    bool enabled_ = false, swept_ = false;
+    bool enabled_ = false, candidate_ = false, chosen_ = false, swept_ = false;
+    decode_choice::Choice choice_;
     std::string src_;
     std::map<std::tuple<int, int, int, int>, Kernels> cache_;
 };
