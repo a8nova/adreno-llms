@@ -123,6 +123,17 @@ private:
     bool       argmax_initialized_  = false;
     bool ensure_argmax_resources_();
 
+    // ── Quantized prefill (NNOPT_QUANT=q4|int8) ──
+    // Runs the prompt through the layers (batched with gemm_q4 when it validated on this device,
+    // else one token at a time) and computes the lm_head for the LAST prompt token only.
+    // Returns the 1-row logits buffer (buf_logits_), or nullptr on failure.
+    int    quant_mode_ = -1;              // -1 unknown, 0 not quantized, 1 quantized
+    bool   quantized_();
+    cl_mem buf_last_hidden_ = nullptr;    // [1, H]
+    cl_mem run_layers_(cl_command_queue queue, const int32_t* ids, int n, int start_pos);
+    cl_mem quant_prefill_logits_(const std::vector<int32_t>& input_ids, int start_pos);
+    int32_t argmax_row_(cl_command_queue queue, cl_mem row);
+
     // ── cl_qcom_recordable_queues integration (NNOPT_RECORD=1).
     // Records the 16-layer-block decode-step dispatch sequence once at the
     // first decode call, replays it on subsequent steps with per-step arg

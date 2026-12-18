@@ -7,13 +7,15 @@
 #include "kernel_profiler.h"
 #include "model_config.h"
 #include "utils.h"
+#include "gemm_q4.h"
 
 #include <clblast.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 
 Model::Model(OpenCLContext& cl_ctx, Weights& weights) : cl_ctx_(cl_ctx), weights_(weights) {
@@ -28,6 +30,7 @@ Model::~Model() {
   if (argmax_partials_idx_) clReleaseMemObject(argmax_partials_idx_);
   if (argmax_out_idx_)      clReleaseMemObject(argmax_out_idx_);
   if (buf_logits_)          clReleaseMemObject(buf_logits_);
+  if (buf_last_hidden_)     clReleaseMemObject(buf_last_hidden_);
   if (utils_program_) clReleaseProgram(utils_program_);
 }
 
@@ -242,14 +245,25 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
   // image-path GEMV only fires at M=1 (see utils.cpp::run_gemv_m1_image_int8).
   // So we run prefill as a sequence of single-token forwards — each one
   // takes the M=1 fast path. Slow but correct. Matches the SmolLM2 port.
-  if (seq_len > 1) {
-    if (const char* q = std::getenv("NNOPT_QUANT"); q && (std::string(q) == "int8" || std::string(q) == "q4")) {
-      std::vector<float> last_logits;
-      for (int i = 0; i < seq_len; ++i) {
-        last_logits = forward(std::vector<int32_t>{input_ids[i]}, start_pos + i);
-      }
-      return last_logits;
-    }
+  //
+  // Now: quant_prefill_logits_() runs the prompt batched through gemm_q4 when that kernel built
+  // and validated on this device (else still one token at a time), and computes the lm_head and
+  // the logits readback for the last prompt token only.
+  if (seq_len > 1 && quantized_()) {
+    cl_mem row = quant_prefill_logits_(input_ids, start_pos);
+    if (!row) return {};
+    std::vector<nnopt_storage_t> row_storage(MODEL_CONFIG::VOCAB_SIZE);
+    cl_int rerr = clEnqueueReadBuffer(cl_ctx_.queue(), row, CL_TRUE, 0,
+                                      (size_t)MODEL_CONFIG::VOCAB_SIZE * sizeof(nnopt_storage_t),
+                                      row_storage.data(), 0, nullptr, nullptr);
+    if (rerr != CL_SUCCESS) { NNOPT_ERROR_FMT("clEnqueueReadBuffer(prefill logits) failed: %d", rerr); return {}; }
+    std::vector<float> logits(MODEL_CONFIG::VOCAB_SIZE);
+#ifdef NNOPT_USE_FP16
+    for (int i = 0; i < MODEL_CONFIG::VOCAB_SIZE; ++i) logits[i] = nnopt_f16_to_f32((uint16_t)row_storage[i]);
+#else
+    for (int i = 0; i < MODEL_CONFIG::VOCAB_SIZE; ++i) logits[i] = (float)row_storage[i];
+#endif
+    return logits;
   }
 
   cl_command_queue queue = cl_ctx_.queue();
@@ -353,12 +367,134 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     for (int i = 0; i < MODEL_CONFIG::VOCAB_SIZE; ++i) logits[i] = (float)row_storage[i];
 #endif
   }
-  // NNOPT_DUMP_LOGITS=<file>: append every returned logits row (float32) for A/B checks.
-  if (const char* dp = std::getenv("NNOPT_DUMP_LOGITS"); dp && dp[0] && !logits.empty()) {
-    if (FILE* f = std::fopen(dp, "ab")) { std::fwrite(logits.data(), sizeof(float), logits.size(), f); std::fclose(f); }
-  }
   NNOPT_CHECKPOINT("forward() complete");
   return logits;
+}
+
+bool Model::quantized_() {
+  if (quant_mode_ < 0) {
+    const char* q = std::getenv("NNOPT_QUANT");
+    quant_mode_ = (q && (std::string(q) == "int8" || std::string(q) == "q4")) ? 1 : 0;
+  }
+  return quant_mode_ == 1;
+}
+
+// Embedding + every decoder layer for n tokens at start_pos. Returns the hidden-state buffer
+// [n, H] (BORROWED: the embedding's persistent output, updated in place by the residual adds).
+cl_mem Model::run_layers_(cl_command_queue queue, const int32_t* ids, int n, int start_pos) {
+  cl_mem hidden = embedding_->forward(queue, (const int*)ids, n);
+  if (!hidden) { NNOPT_ERROR("run_layers_: embedding forward failed"); return nullptr; }
+  const size_t elems = (size_t)n * MODEL_CONFIG::HIDDEN_SIZE;
+  for (int i = 0; i < num_layers_; ++i) {
+    cl_mem op_norm = operator_norm_[i]->forward(queue, hidden, n);
+    if (!op_norm) return nullptr;
+    cl_mem op_out = nullptr;
+    if (layer_has_attention(i)) {
+      op_out = attn_[i]->forward(queue, op_norm, n, start_pos);
+    } else if (layer_has_convolution(i)) {
+      op_out = conv_[i]->forward(queue, op_norm, n, start_pos);
+    }
+    if (!op_out) { NNOPT_ERROR_FMT("run_layers_: layer %d op failed (n=%d)", i, n); return nullptr; }
+    element_add_inplace(queue, utils_program_, hidden, op_out, elems);
+    cl_mem ffn_norm = ffn_norm_[i]->forward(queue, hidden, n);
+    cl_mem mlp_out = ffn_norm ? mlp_[i]->forward(queue, ffn_norm, n) : nullptr;
+    if (!mlp_out) { NNOPT_ERROR_FMT("run_layers_: layer %d mlp failed (n=%d)", i, n); return nullptr; }
+    element_add_inplace(queue, utils_program_, hidden, mlp_out, elems);
+  }
+  return hidden;
+}
+
+// Quantized prefill. The old path ran every prompt token as a full single-token forward,
+// including the 65536-row lm_head and a blocking logits readback that were thrown away for all
+// but the last token. Here:
+//   * batched (gemm_q4 built + validated on this device): the prompt goes through each layer in
+//     chunks of NNOPT_PREFILL_CHUNK tokens (default 128); KV and conv state continue across
+//     chunks exactly like a prefix-cache follow-up (start_pos > 0);
+//   * otherwise: same per-token layer loop as before, minus the per-token lm_head and readback;
+// then the final norm + lm_head run on the last prompt row only (M=1 GEMV path).
+cl_mem Model::quant_prefill_logits_(const std::vector<int32_t>& input_ids, int start_pos) {
+  cl_command_queue queue = cl_ctx_.queue();
+  const int n = (int)input_ids.size();
+  const int H = MODEL_CONFIG::HIDDEN_SIZE;
+  const bool batched = nnopt_qgemm_ready(queue);
+  static bool announced = false;
+  if (!announced) {
+    announced = true;
+    std::cerr << "NNOPT_PREFILL: " << (batched ? "batched (gemm_q4)" : "per-token") << std::endl;
+  }
+
+  cl_mem hidden = nullptr;
+  int last_rows = 1;
+  if (batched) {
+    int chunk = 128;
+    if (const char* c = std::getenv("NNOPT_PREFILL_CHUNK"); c && std::atoi(c) > 0) chunk = std::atoi(c);
+    for (int off = 0; off < n; off += chunk) {
+      const int m = std::min(chunk, n - off);
+      hidden = run_layers_(queue, input_ids.data() + off, m, start_pos + off);
+      if (!hidden) return nullptr;
+      last_rows = m;
+      clFlush(queue);
+    }
+  } else {
+    for (int i = 0; i < n; ++i) {
+      hidden = run_layers_(queue, input_ids.data() + i, 1, start_pos + i);
+      if (!hidden) return nullptr;
+      clFlush(queue);
+    }
+  }
+
+  cl_int err = CL_SUCCESS;
+  const size_t row_bytes = (size_t)H * sizeof(nnopt_storage_t);
+  if (!buf_last_hidden_) {
+    buf_last_hidden_ = clCreateBuffer(cl_ctx_.context(), CL_MEM_READ_WRITE, row_bytes, nullptr, &err);
+    if (err != CL_SUCCESS) { buf_last_hidden_ = nullptr; NNOPT_ERROR_FMT("alloc last_hidden: %d", err); return nullptr; }
+  }
+  err = clEnqueueCopyBuffer(queue, hidden, buf_last_hidden_, (size_t)(last_rows - 1) * row_bytes, 0, row_bytes,
+                            0, nullptr, nullptr);
+  if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("copy last hidden row: %d", err); return nullptr; }
+
+  cl_mem normed = embedding_norm_->forward(queue, buf_last_hidden_, 1);
+  if (!normed) return nullptr;
+  cl_mem W = weights_.has_tensor("lm_head.weight")
+               ? weights_.get_buffer("lm_head.weight")
+               : weights_.get_buffer("model.embed_tokens.weight");
+  if (!W) { NNOPT_ERROR("lm_head weight not found"); return nullptr; }
+  cl_mem logits_buf = ensure_logits_buf(cl_ctx_.context(), buf_logits_, buf_logits_seq_capacity_, 1);
+  if (!logits_buf) return nullptr;
+  if (!pytorch_linear(queue, 1, MODEL_CONFIG::VOCAB_SIZE, H, normed, W, logits_buf)) {
+    NNOPT_ERROR("pytorch_linear(lm_head) failed");
+    return nullptr;
+  }
+  return logits_buf;  // row 0 = last prompt token
+}
+
+// GPU argmax over one logits row at offset 0 (2-pass kernel, single int32 readback).
+int32_t Model::argmax_row_(cl_command_queue queue, cl_mem row) {
+  if (!ensure_argmax_resources_()) return -1;
+  const int V = MODEL_CONFIG::VOCAB_SIZE;
+  const int CHUNK = 1024;
+  const int num_wg = (V + CHUNK - 1) / CHUNK;
+  cl_int err = clSetKernelArg(argmax_block_kernel_, 0, sizeof(cl_mem), &row);
+  err |= clSetKernelArg(argmax_block_kernel_, 1, sizeof(cl_mem), &argmax_partials_val_);
+  err |= clSetKernelArg(argmax_block_kernel_, 2, sizeof(cl_mem), &argmax_partials_idx_);
+  err |= clSetKernelArg(argmax_block_kernel_, 3, sizeof(int),    &V);
+  if (err != CL_SUCCESS) return -1;
+  size_t gws_b = (size_t)num_wg * 64, lws_b = 64;
+  err = clEnqueueNDRangeKernel(queue, argmax_block_kernel_, 1, nullptr, &gws_b, &lws_b, 0, nullptr,
+                               KernelProfiler::event_for("argmax_block"));
+  if (err != CL_SUCCESS) return -1;
+  err  = clSetKernelArg(argmax_final_kernel_, 0, sizeof(cl_mem), &argmax_partials_val_);
+  err |= clSetKernelArg(argmax_final_kernel_, 1, sizeof(cl_mem), &argmax_partials_idx_);
+  err |= clSetKernelArg(argmax_final_kernel_, 2, sizeof(cl_mem), &argmax_out_idx_);
+  err |= clSetKernelArg(argmax_final_kernel_, 3, sizeof(int),    &num_wg);
+  if (err != CL_SUCCESS) return -1;
+  size_t gws_f = 64, lws_f = 64;
+  err = clEnqueueNDRangeKernel(queue, argmax_final_kernel_, 1, nullptr, &gws_f, &lws_f, 0, nullptr,
+                               KernelProfiler::event_for("argmax_final"));
+  if (err != CL_SUCCESS) return -1;
+  int32_t result = -1;
+  err = clEnqueueReadBuffer(queue, argmax_out_idx_, CL_TRUE, 0, sizeof(int32_t), &result, 0, nullptr, nullptr);
+  return err == CL_SUCCESS ? result : -1;
 }
 
 std::vector<float> Model::forward_decode(int32_t token_id, int start_pos) {
@@ -379,15 +515,11 @@ int32_t Model::forward_greedy(const std::vector<int32_t>& input_ids, int start_p
   // Same int8 prefill-via-decode-loop as the dense forward() above. The
   // CLBlast Hgemm path used at M>1 cannot consume int8 weights. Run prefill
   // tokens one-by-one through the M=1 int8 fast path, then argmax once.
-  if (seq_len > 1) {
-    if (const char* q = std::getenv("NNOPT_QUANT"); q && (std::string(q) == "int8" || std::string(q) == "q4")) {
-      int32_t last_token = -1;
-      for (int i = 0; i < seq_len; ++i) {
-        last_token = forward_greedy(std::vector<int32_t>{input_ids[i]}, start_pos + i);
-        if (last_token < 0) return -1;
-      }
-      return last_token;
-    }
+  // (Now batched when gemm_q4 validated, lm_head on the last token only: see forward().)
+  if (seq_len > 1 && quantized_()) {
+    cl_mem row = quant_prefill_logits_(input_ids, start_pos);
+    if (!row) return -1;
+    return argmax_row_(cl_ctx_.queue(), row);
   }
 
   cl_command_queue queue = cl_ctx_.queue();
@@ -647,6 +779,20 @@ bool Model::forward_greedy_chained_enqueue(int start_pos) {
   return true;
 }
 
+// Test hook (off unless the env is set). NNOPT_DUMP_LOGITS=<file> appends the fp32 logits of the
+// last prompt token of every request (the row the first reply token is sampled from), so two engine
+// builds can be compared numerically on the same phone. NNOPT_DUMP_LOGITS_ALL=1 also appends every
+// decode-step row, so a request contributes one row per generated token (host-sampler path only).
+static void dump_logits_row(const std::vector<float>& logits, bool prefill) {
+  static const char* path = [] { const char* p = std::getenv("NNOPT_DUMP_LOGITS"); return (p && p[0]) ? p : nullptr; }();
+  static const bool all = [] { const char* e = std::getenv("NNOPT_DUMP_LOGITS_ALL"); return e && e[0] == '1'; }();
+  if (!path || logits.empty() || (!prefill && !all)) return;
+  if (FILE* f = std::fopen(path, "ab")) {
+    std::fwrite(logits.data(), sizeof(float), logits.size(), f);
+    std::fclose(f);
+  }
+}
+
 std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int max_new_tokens, SamplerConfig sampler_config, TokenCallback on_token, int n_past) {
   NNOPT_CHECKPOINT("generate() started");
   Sampler sampler(sampler_config);
@@ -678,14 +824,7 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
   } else {
     auto logits = forward(prefill_ids, /*start_pos=*/past);
     if (logits.empty()) { NNOPT_ERROR("prefill forward() returned empty logits"); return ids; }
-    // Test hook: NNOPT_DUMP_LOGITS=<file> appends the prefill's last-token logits (fp32) so two
-    // engine builds can be compared numerically on the same phone. Off unless the env is set.
-    if (const char* dp = std::getenv("NNOPT_DUMP_LOGITS"); dp && dp[0]) {
-      if (FILE* df = std::fopen(dp, "ab")) {
-        std::fwrite(logits.data(), sizeof(float), logits.size(), df);
-        std::fclose(df);
-      }
-    }
+    dump_logits_row(logits, /*prefill=*/true);
     next_token = sampler.sample(logits, generated);
   }
   ids.push_back(next_token);
@@ -787,6 +926,7 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
       const double t0 = dtime ? now_ms() : 0.0;
       auto logits = forward(std::vector<int32_t>{next_token}, pos);
       if (logits.empty()) { NNOPT_ERROR("decode forward() returned empty logits"); break; }
+      dump_logits_row(logits, /*prefill=*/false);
       const double t1 = dtime ? now_ms() : 0.0;
       next_token = sampler.sample(logits, generated);
       if (dtime) { t_fwd_ms += t1 - t0; t_smp_ms += now_ms() - t1; ++t_n; }

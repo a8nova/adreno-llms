@@ -53,6 +53,9 @@ Attention::~Attention() {
     if (buf_proj_) clReleaseMemObject(buf_proj_);
 }
 
+static cl_mem s_scores_shared = nullptr;
+static size_t s_scores_shared_elems = 0;
+
 bool Attention::ensure_buffers_(int seq_q, int seq_k) {
     const int H = MODEL_CONFIG::HIDDEN_SIZE;
     const int QH = MODEL_CONFIG::NUM_ATTENTION_HEADS;
@@ -61,12 +64,32 @@ bool Attention::ensure_buffers_(int seq_q, int seq_k) {
     const int Q_DIM = QH * D;
     const int KV_DIM = KVH * D;
 
-    bool need_seq_q = seq_q > buf_seq_q_capacity_ || !buf_q_;
-    bool need_seq_k = seq_k > buf_seq_k_capacity_ || !buf_scores_;
-    if (!need_seq_q && !need_seq_k) return true;
-
     cl_context ctx = cl_ctx_.context();
     cl_int err = CL_SUCCESS;
+
+    // Scores [QH, seq_q, seq_k] live in ONE scratch buffer shared by every attention layer
+    // (layers run one after another on the in-order queue, so they never overlap). It is sized
+    // by the element count actually needed, so a multi-token prefill chunk at a long context
+    // grows it once instead of each layer holding its own copy. Decode keeps 2x seq_k headroom
+    // so it does not reallocate every token. Each layer holds its own reference.
+    {
+        const size_t need = (size_t)QH * (size_t)seq_q * (size_t)seq_k;
+        if (!s_scores_shared || need > s_scores_shared_elems) {
+            const size_t elems = (size_t)QH * std::max<size_t>(std::max<size_t>((size_t)seq_q * seq_k, (size_t)seq_k * 2), 64);
+            if (s_scores_shared) { clReleaseMemObject(s_scores_shared); s_scores_shared = nullptr; s_scores_shared_elems = 0; }
+            s_scores_shared = clCreateBuffer(ctx, CL_MEM_READ_WRITE, elems * sizeof(nnopt_storage_t), nullptr, &err);
+            if (err != CL_SUCCESS || !s_scores_shared) { s_scores_shared = nullptr; return false; }
+            s_scores_shared_elems = elems;
+        }
+        if (buf_scores_ != s_scores_shared) {
+            if (buf_scores_) clReleaseMemObject(buf_scores_);
+            buf_scores_ = s_scores_shared;
+            clRetainMemObject(buf_scores_);
+        }
+    }
+
+    bool need_seq_q = seq_q > buf_seq_q_capacity_ || !buf_q_;
+    if (!need_seq_q) return true;
 
     if (need_seq_q) {
         if (buf_q_) { clReleaseMemObject(buf_q_); buf_q_ = nullptr; }
@@ -92,15 +115,6 @@ bool Attention::ensure_buffers_(int seq_q, int seq_k) {
         buf_proj_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, s * H * sizeof(nnopt_storage_t), nullptr, &err);
         if (err != CL_SUCCESS) return false;
         buf_seq_q_capacity_ = seq_q;
-    }
-    if (need_seq_k) {
-        if (buf_scores_) { clReleaseMemObject(buf_scores_); buf_scores_ = nullptr; }
-        // Grow with headroom (×2) so we don't realloc on every decode token.
-        int new_cap = std::max(seq_k * 2, 64);
-        size_t bytes = (size_t)QH * (size_t)buf_seq_q_capacity_ * (size_t)new_cap * sizeof(nnopt_storage_t);
-        buf_scores_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, bytes, nullptr, &err);
-        if (err != CL_SUCCESS) return false;
-        buf_seq_k_capacity_ = new_cap;
     }
     return true;
 }
