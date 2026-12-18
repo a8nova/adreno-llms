@@ -757,9 +757,21 @@ int main(int argc, char* argv[]) {
         std::cerr << "SERVE_READY" << std::endl;
         // Cross-request prefix cache: the KV and conv caches persist between requests, so a follow-up
         // whose prompt strictly extends the previous turn only prefills its NEW tokens (warm chat).
-        // cached_ids mirrors exactly what's resident in those caches — the prior prompt + reply, minus
-        // the final token, which is generated but never fed back so never entered the caches.
+        // cached_ids mirrors exactly what's resident in those caches (Model::resident_tokens()): the
+        // prior prompt + reply, usually minus the final token, which is sampled but never fed back.
         std::vector<int> cached_ids;
+        // The replies of the conversation served last, by assistant turn: the text the client sends back
+        // as history, and the tokens the model generated for it. encode() is greedy longest-match, so
+        // re-encoding a reply often splits a word differently from how the model wrote it ("-sleep" =
+        // "-s|leep" generated, "-sl|ee|p" re-encoded), which made the next prompt miss the cache and
+        // re-read the whole chat. A turn with the same text gets its original tokens back.
+        struct Reply { std::string text; std::vector<int> ids; };
+        std::vector<Reply> replies;
+        auto trim = [](const std::string& s) {  // the client trims replies before storing them
+            const char* ws = " \t\r\n";
+            const size_t a = s.find_first_not_of(ws);
+            return a == std::string::npos ? std::string() : s.substr(a, s.find_last_not_of(ws) - a + 1);
+        };
         std::string header;
         while (std::getline(std::cin, header)) {
             if (header.empty()) continue;
@@ -784,8 +796,18 @@ int main(int argc, char* argv[]) {
             auto add = [&](const std::string& s){ auto e = tokenizer.encode(s, /*add_bos=*/false); ids.insert(ids.end(), e.begin(), e.end()); };
             ids.push_back(BOS);
             if (!rq_system.empty()) { ids.push_back(IM_START); add("system\n" + rq_system); ids.push_back(IM_END); add("\n"); }
+            std::vector<Reply> turns;  // this conversation's replies so far
             if (rq_usehist) for (const auto& t : load_history("history.bin")) {
-                ids.push_back(IM_START); add(std::string(t.role == 'A' ? "assistant" : "user") + "\n" + t.content); ids.push_back(IM_END); add("\n");
+                ids.push_back(IM_START);
+                const size_t k = turns.size();
+                if (t.role == 'A' && k < replies.size() && !replies[k].ids.empty() && replies[k].text == t.content) {
+                    add("assistant\n"); ids.insert(ids.end(), replies[k].ids.begin(), replies[k].ids.end());
+                    turns.push_back(replies[k]);
+                } else {
+                    add(std::string(t.role == 'A' ? "assistant" : "user") + "\n" + t.content);
+                    if (t.role == 'A') turns.push_back({t.content, {}});
+                }
+                ids.push_back(IM_END); add("\n");
             }
             ids.push_back(IM_START); add("user\n" + rq_prompt); ids.push_back(IM_END); add("\n");
             ids.push_back(IM_START); add("assistant\n");
@@ -814,9 +836,12 @@ int main(int argc, char* argv[]) {
                 n_past = (int)cached_ids.size();
             }
             auto out_ids = model.generate(ids, rq_max, sc, on_token, n_past);
-            // Mirror the caches: prompt + generated, minus the final (un-fed-back) token.
-            cached_ids.assign(out_ids.begin(), out_ids.end());
-            if (!cached_ids.empty()) cached_ids.pop_back();
+            cached_ids.assign(out_ids.begin(), out_ids.begin() + std::min(out_ids.size(), (size_t)model.resident_tokens()));
+            std::vector<int> reply_ids(out_ids.begin() + std::min(out_ids.size(), prompt_toks), out_ids.end());
+            if (!reply_ids.empty() && reply_ids.back() == IM_END) reply_ids.pop_back();
+            turns.push_back({trim(tokenizer.decode(reply_ids)), reply_ids});
+            replies = std::move(turns);
+            std::cerr << "serve: prompt " << prompt_toks << " tokens, " << n_past << " reused from the previous turn\n";
             const auto t_end = std::chrono::steady_clock::now();
             auto secs = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b){ return std::chrono::duration<double>(b - a).count(); };
             const double ttft = got_first ? secs(t_req, t_first) : 0.0;

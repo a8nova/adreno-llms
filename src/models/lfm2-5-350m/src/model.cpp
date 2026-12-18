@@ -800,6 +800,7 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
   NNOPT_CHECKPOINT("generate() started");
   Sampler sampler(sampler_config);
   auto ids = prompt_ids;
+  resident_tokens_ = 0;  // set below as tokens enter the caches; stays 0 if anything fails
 
   if (prompt_ids.empty()) {
     NNOPT_ERROR("generate(): empty prompt");
@@ -842,6 +843,7 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
     dump_logits_row(logits, /*prefill=*/true);
     next_token = sampler.sample(logits, generated);
   }
+  resident_tokens_ = total;
   ids.push_back(next_token);
   generated.push_back(next_token);
   NNOPT_BENCH_FIRST_TOKEN();
@@ -880,14 +882,18 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
       if (!forward_greedy_chained_enqueue(pos)) {
         NNOPT_ERROR("chained decode forward failed");
         nnopt_selfcheck_invalidate_all();
+        resident_tokens_ = 0;
         break;
       }
+      // This loop learns of EOS one forward late, so the stop token itself enters the caches here.
+      resident_tokens_ = pos + 1;
 
       cl_int rerr = clEnqueueReadBuffer(queue, argmax_out_idx_, CL_FALSE, 0,
                                         sizeof(int32_t), &host_int[cur_slot],
                                         0, nullptr, &readback_event[cur_slot]);
       if (rerr != CL_SUCCESS) {
         NNOPT_ERROR_FMT("chained async readback enqueue failed (%d)", (int)rerr);
+        resident_tokens_ = 0;
         break;
       }
       slot_pending[cur_slot] = true;
@@ -937,16 +943,17 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
     const int pos = (int)prompt_ids.size() + (i - 1);
     if (greedy_fast) {
       next_token = forward_greedy(std::vector<int32_t>{next_token}, pos);
-      if (next_token < 0) { NNOPT_ERROR("decode forward_greedy failed"); nnopt_selfcheck_invalidate_all(); break; }
+      if (next_token < 0) { NNOPT_ERROR("decode forward_greedy failed"); nnopt_selfcheck_invalidate_all(); resident_tokens_ = 0; break; }
     } else {
       const double t0 = dtime ? now_ms() : 0.0;
       auto logits = forward(std::vector<int32_t>{next_token}, pos);
-      if (logits.empty()) { NNOPT_ERROR("decode forward() returned empty logits"); nnopt_selfcheck_invalidate_all(); break; }
+      if (logits.empty()) { NNOPT_ERROR("decode forward() returned empty logits"); nnopt_selfcheck_invalidate_all(); resident_tokens_ = 0; break; }
       dump_logits_row(logits, /*prefill=*/false);
       const double t1 = dtime ? now_ms() : 0.0;
       next_token = sampler.sample(logits, generated);
       if (dtime) { t_fwd_ms += t1 - t0; t_smp_ms += now_ms() - t1; ++t_n; }
     }
+    resident_tokens_ = pos + 1;
     ids.push_back(next_token);
     generated.push_back(next_token);
     // EOS check BEFORE emit (see first-token note): stop on <|im_end|> without streaming its text.
