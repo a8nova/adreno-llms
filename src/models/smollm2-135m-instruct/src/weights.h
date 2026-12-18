@@ -64,6 +64,12 @@ private:
     uint8_t* mapped_ = nullptr;
     size_t mapped_size_ = 0;
     int mapped_fd_ = -1;
+    // True only for a real file mapping: MADV_DONTNEED would zero the malloc fallback.
+    bool mmap_backed_ = false;
+
+    // Read a tensor from the file before its upload / unmap its file pages after it.
+    void read_ahead(size_t offset, size_t nbytes) const;
+    void advise_dontneed(size_t offset, size_t nbytes);
 
     struct TensorMeta {
         size_t offset;
