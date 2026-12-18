@@ -9,6 +9,7 @@
 // emits a step type not handled here.
 
 #include "tokenizer.h"
+#include "model_config.h"
 
 #include <algorithm>
 #include <array>
@@ -549,7 +550,7 @@ std::vector<int32_t> Tokenizer::encode_with_image(
 
     std::vector<int32_t> out;
     out.reserve(8 + user_ids.size() + newline_ids.size() * 3
-                + n_image_tokens + text_ids.size() + assistant_ids.size());
+                + n_image_tokens + n_tiles + 3 + text_ids.size() + assistant_ids.size());
 
     // <|startoftext|><|im_start|>user\n
     out.push_back(bos);
@@ -557,8 +558,30 @@ std::vector<int32_t> Tokenizer::encode_with_image(
     out.insert(out.end(), user_ids.begin(), user_ids.end());
     out.insert(out.end(), newline_ids.begin(), newline_ids.end());
 
-    // <image>*N
-    for (int k = 0; k < n_image_tokens; ++k) out.push_back(img_token);
+    // Image block, laid out as Lfm2VlProcessor.expand_text_with_placeholders does
+    // with use_image_special_tokens=true (the released processor setting):
+    //   <|image_start|>
+    //     split photo: for each tile <|img_row_R_col_C|> <image>*tile_tokens,
+    //                  then <|img_thumbnail|> <image>*n_thumb
+    //     one picture: <image>*n_thumb
+    //   <|image_end|>
+    auto push_special = [&](const std::string& name) {
+        if (!MODEL_CONFIG::USE_IMAGE_SPECIAL_TOKENS) return;
+        const int32_t id = token_to_id(name);
+        if (id >= 0) out.push_back(id);
+    };
+    push_special("<|image_start|>");
+    for (int t = 0; t < n_tiles; ++t) {
+        push_special("<|img_row_" + std::to_string(t / grid_w + 1) +
+                     "_col_" + std::to_string(t % grid_w + 1) + "|>");
+        out.insert(out.end(), (size_t)tile_tokens, img_token);
+    }
+    const int n_thumb = n_image_tokens - n_tiles * tile_tokens;
+    if (n_thumb > 0) {
+        if (split) push_special("<|img_thumbnail|>");
+        out.insert(out.end(), (size_t)n_thumb, img_token);
+    }
+    push_special("<|image_end|>");
 
     // {prompt}<|im_end|>\n
     out.insert(out.end(), text_ids.begin(), text_ids.end());
