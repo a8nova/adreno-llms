@@ -94,6 +94,8 @@ private:
     // pages (MADV_DONTNEED) so the host RSS doesn't carry a redundant full copy of the weights
     // alongside the GPU copy. No-op unless [mmap_backed_]. Ported from smolvlm-256m.
     void advise_dontneed(size_t offset, size_t nbytes);
+    // Ask the kernel to read a tensor from the file before it is uploaded.
+    void read_ahead(size_t offset, size_t nbytes) const;
 
     struct TensorMeta {
         size_t offset;
