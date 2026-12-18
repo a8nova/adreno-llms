@@ -3,6 +3,8 @@
 // kernel dispatch helpers live in layers/{attention,mlp,embedding,layer_norm}.cpp.
 #include "model.h"
 
+#include <atomic>
+
 // Architectures this runtime has kernels for. The forward pass below is a
 // uniform dense decoder: fused QKV, QK-norm, GQA over a per-token KV cache,
 // full RoPE, SwiGLU MLP. A hybrid stack ("qwen35" — 3 Gated-DeltaNet linear
@@ -33,11 +35,27 @@ DeviceModel::DeviceModel(const Nnb& nnb, OpenCLContext& ocl, const std::string& 
         }
         exit(5);
     }
-    build_programs(kdir);
+    const auto t0 = std::chrono::steady_clock::now();
+    mali_fwd_ = mali_init(kdir);
+    if (!mali_fwd_) build_programs(kdir);
+    const auto t1 = std::chrono::steady_clock::now();
     upload_weights();
+    const auto t2 = std::chrono::steady_clock::now();
+    auto ms = [](auto d) { return (int)std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
+    fprintf(stderr, "[load] kernels %d ms, weights %d ms\n", ms(t1 - t0), ms(t2 - t1));
     choose_context();
-    make_scratch();
     make_rope_tables();
+    if (mali_fwd_) {
+        mali_scratch();
+        if (!mali_check()) {
+            fprintf(stderr, "[mali] falling back to the generic kernels\n");
+            mali_fwd_ = false;
+            mali_.set_check(true);   // the generic path compares with its own kernels on first use
+            build_programs(kdir);
+            for (auto* c : {&kcache_, &vcache_}) { for (cl_mem m : *c) clReleaseMemObject(m); c->clear(); }
+        }
+    }
+    if (!mali_fwd_) make_scratch();
     ctr_.resize((size_t)CTX_CAP + 1);
     for (int i = 0; i <= CTX_CAP; ++i) ctr_[i] = i;
     prof_.on = getenv("BONSAI_PROF") != nullptr;
@@ -53,7 +71,7 @@ DeviceModel::DeviceModel(const Nnb& nnb, OpenCLContext& ocl, const std::string& 
         hout_.resize((size_t)(2 * m_.ffn * hybrid_frac_) + 256);
         fprintf(stderr, "[hybrid] CPU+GPU on: frac=%.2f threads=%d\n",
                 hybrid_frac_, hybrid_threads_);
-    } else if (!no_xsum_ && !use_img_) {
+    } else if (!mali_fwd_ && !no_xsum_ && !use_img_) {
         mali_.init(ocl_.context(), ocl_.device(), ocl_.queue(), kdir, ES == 2,
                    std::max({m_.hidden, m_.ffn, m_.heads * m_.head_dim}), M_MAX);
         if (kprof_.on) mali_.on_launch = [this](cl_kernel k) { return kprof_.next(k); };
@@ -70,9 +88,9 @@ void DeviceModel::choose_context() {
     clGetDeviceInfo(ocl_.device(), CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(gmem), &gmem, nullptr);
     const double weights = (double)nnb_.bytes();
     const bool kv4 = getenv("BONSAI_KV4") != nullptr;
-    const double grp = kv4 ? (2.0 + m_.head_dim / 2.0) : (double)m_.head_dim * ES;
+    const double grp = mali_fwd_ ? m_.head_dim * 2.0 : kv4 ? (2.0 + m_.head_dim / 2.0) : (double)m_.head_dim * ES;
     const double per_tok = (double)m_.layers * 2 * m_.kv_heads * grp +
-                           (double)m_.heads * M_MAX * ES + (double)m_.head_dim * 2 * 4;
+                           (double)m_.heads * (mali_fwd_ ? mali_mb_ : M_MAX) * ES + (double)m_.head_dim * 2 * 4;
     const double margin = 512.0 * 1048576.0;   // scratch, logits, prefill buffers, driver
     const double spare = (double)gmem - weights - margin;
     const int fit = spare > 0 ? (int)(spare / per_tok) & ~255 : 0;
@@ -91,6 +109,7 @@ int DeviceModel::forward(int token, int pos, bool want_logits) {
         fprintf(stderr, "FATAL: pos %d >= KV cap %d\n", pos, CTX_CAP);
         exit(3);
     }
+    if (mali_fwd_) { mali_forward(&token, 1, pos, want_logits); return want_logits ? 0 : -1; }
     const int H = m_.hidden, NH = m_.heads, KH = m_.kv_heads,
               D = m_.head_dim, FF = m_.ffn;
     cl_command_queue q = ocl_.queue();
@@ -215,6 +234,23 @@ void DeviceModel::prefill(const int* tokens, int M, int pos0) {
                                 (size_t)H * ES, 0, nullptr, nullptr), "p.x");
 }
 
+int DeviceModel::read_prompt(const int* tokens, int n, int pos0) {
+    const int M = mali_fwd_ ? std::min(n, mali_mb_) : 1;
+    if (mali_fwd_) mali_forward(tokens, M, pos0, false);
+    else       forward(tokens[0], pos0, false);
+    // Keep two passes in flight: enough that the GPU never waits for the host, few enough that
+    // Stop, the progress lines and the measured time follow the GPU and not the enqueueing.
+    cl_event done = nullptr;
+    CLCHECK(clEnqueueMarkerWithWaitList(ocl_.queue(), 0, nullptr, &done), "prompt marker");
+    clFlush(ocl_.queue());
+    if (prompt_ev_) {
+        CLCHECK(clWaitForEvents(1, &prompt_ev_), "prompt pass");
+        clReleaseEvent(prompt_ev_);
+    }
+    prompt_ev_ = done;
+    return M;
+}
+
 int DeviceModel::read_token() {   // blocking read of the latest argmax result
     int next = -1;
     CLCHECK(clEnqueueReadBuffer(ocl_.queue(), amax_, CL_TRUE, 0, 4, &next,
@@ -337,56 +373,81 @@ cl_mem DeviceModel::scratch(size_t n, const char* what) {
     return m;
 }
 
+// K-MAJOR TRANSPOSE at upload: bits_t[u][row], scales_t[u][row] — adjacent GEMV lanes (rows) read
+// adjacent words: coalesced. Several tensors that share K are stacked along the row dimension.
+// The work is memory traffic, so rows are handled in blocks (each block writes short runs instead
+// of one unit per stride) and the blocks are spread over a few threads.
+static void split_units(const std::vector<const Tensor*>& ts, size_t U, size_t Ntot,
+                        uint8_t* bits, uint8_t* scales) {
+    constexpr size_t BLK = 64;
+    struct Job { const uint8_t* src; size_t base, r0, r1; };
+    std::vector<Job> jobs;
+    size_t base = 0;
+    for (const Tensor* t : ts) {
+        const size_t N = (size_t)t->ne(1);
+        for (size_t r = 0; r < N; r += BLK) jobs.push_back({t->data, base, r, std::min(N, r + BLK)});
+        base += N;
+    }
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
+            const Job& b = jobs[j];
+            for (size_t u = 0; u < U; ++u) {
+                const uint8_t* unit = b.src + (b.r0 * U + u) * 18;
+                size_t dst = u * Ntot + b.base + b.r0;
+                for (size_t r = b.r0; r < b.r1; ++r, ++dst, unit += U * 18) {
+                    memcpy(scales + dst * 2, unit, 2);
+                    memcpy(bits + dst * 16, unit + 2, 16);
+                }
+            }
+        }
+    };
+    const int nt = std::max(1, std::min({4, (int)std::thread::hardware_concurrency(), (int)(jobs.size() / 4)}));
+    std::vector<std::thread> th;
+    for (int i = 1; i < nt; ++i) th.emplace_back(work);
+    work();
+    for (auto& t : th) t.join();
+}
+
 DeviceModel::QW DeviceModel::upload_q1_fused(const std::vector<std::string>& names) {
+    std::vector<const Tensor*> ts;
     size_t U = 0, Ntot = 0;
     for (const auto& n : names) {
-        const Tensor& t = nnb_.get(n);
-        U = (size_t)t.ne(0) / 128;
-        Ntot += (size_t)t.ne(1);
+        ts.push_back(&nnb_.get(n));
+        U = (size_t)ts.back()->ne(0) / 128;
+        Ntot += (size_t)ts.back()->ne(1);
     }
-    std::vector<uint8_t> bits(U * Ntot * 16);
-    std::vector<uint8_t> scales(U * Ntot * 2);
-    size_t row_base = 0;
-    for (const auto& n : names) {
-        const Tensor& t = nnb_.get(n);
-        const size_t N = (size_t)t.ne(1);
-        const uint8_t* p = t.data;
-        for (size_t row = 0; row < N; ++row)
-            for (size_t u = 0; u < U; ++u) {
-                const uint8_t* unit = p + (row * U + u) * 18;
-                const size_t dst = u * Ntot + row_base + row;
-                memcpy(&scales[dst * 2], unit, 2);
-                memcpy(&bits[dst * 16], unit + 2, 16);
-            }
-        row_base += N;
-    }
+    const size_t nb = U * Ntot * 16, ns = U * Ntot * 2;
     QW w;
-    w.bits = upload(bits.data(), bits.size(), "fused.bits");
-    w.scales = upload(scales.data(), scales.size(), "fused.scales");
-    w.bits_img = make_bits_image(w.bits, bits.size() / 16);
+    if (mali_fwd_) {
+        // CPU and GPU share memory here: write the buffer in place instead of building a copy.
+        cl_int e1, e2, e3, e4;
+        cl_command_queue q = ocl_.queue();
+        w.bits = clCreateBuffer(ocl_.context(), CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, nb, nullptr, &e1);
+        w.scales = clCreateBuffer(ocl_.context(), CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, ns, nullptr, &e2);
+        CLCHECK(e1, names[0].c_str());
+        CLCHECK(e2, names[0].c_str());
+        void* pb = clEnqueueMapBuffer(q, w.bits, CL_TRUE, CL_MAP_WRITE_INVALIDATE_REGION, 0, nb, 0, nullptr, nullptr, &e3);
+        void* ps = clEnqueueMapBuffer(q, w.scales, CL_TRUE, CL_MAP_WRITE_INVALIDATE_REGION, 0, ns, 0, nullptr, nullptr, &e4);
+        CLCHECK(e3, "map bits");
+        CLCHECK(e4, "map scales");
+        split_units(ts, U, Ntot, (uint8_t*)pb, (uint8_t*)ps);
+        CLCHECK(clEnqueueUnmapMemObject(q, w.bits, pb, 0, nullptr, nullptr), "unmap bits");
+        CLCHECK(clEnqueueUnmapMemObject(q, w.scales, ps, 0, nullptr, nullptr), "unmap scales");
+        // The file's pages are no longer needed; on a 4 GB phone they are the difference between
+        // staying alive and being killed.
+        for (const Tensor* t : ts) nnb_.forget(*t);
+    } else {
+        std::vector<uint8_t> bits(nb), scales(ns);
+        split_units(ts, U, Ntot, bits.data(), scales.data());
+        w.bits = upload(bits.data(), nb, (names[0] + ".bits").c_str());
+        w.scales = upload(scales.data(), ns, (names[0] + ".scales").c_str());
+    }
+    w.bits_img = make_bits_image(w.bits, nb / 16);
     return w;
 }
 
-DeviceModel::QW DeviceModel::upload_q1(const std::string& n) {
-    // K-MAJOR TRANSPOSE at upload: bits_t[u][row], scales_t[u][row] —
-    // adjacent GEMV lanes (rows) read adjacent words: coalesced.
-    const Tensor& t = nnb_.get(n);
-    const size_t U = (size_t)t.ne(0) / 128, N = (size_t)t.ne(1);
-    std::vector<uint8_t> bits(U * N * 16);
-    std::vector<uint8_t> scales(U * N * 2);
-    const uint8_t* p = t.data;
-    for (size_t row = 0; row < N; ++row)
-        for (size_t u = 0; u < U; ++u) {
-            const uint8_t* unit = p + (row * U + u) * 18;
-            memcpy(&scales[(u * N + row) * 2], unit, 2);
-            memcpy(&bits[(u * N + row) * 16], unit + 2, 16);
-        }
-    QW w;
-    w.bits = upload(bits.data(), bits.size(), (n + ".bits").c_str());
-    w.scales = upload(scales.data(), scales.size(), (n + ".scales").c_str());
-    w.bits_img = make_bits_image(w.bits, bits.size() / 16);
-    return w;
-}
+DeviceModel::QW DeviceModel::upload_q1(const std::string& n) { return upload_q1_fused({n}); }
 
 void DeviceModel::upload_weights() {
     auto Q = [&](const std::string& n) { return upload_q1(n); };

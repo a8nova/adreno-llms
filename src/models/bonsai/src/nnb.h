@@ -105,6 +105,13 @@ class Nnb {
         return it->second;
     }
     bool has(const std::string& name) const { return tensors_.count(name) != 0; }
+    // Drop this tensor's file pages from the process. The data stays readable (it is read again
+    // from the file); only whole pages inside the tensor are dropped.
+    void forget(const Tensor& t) const {
+        const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+        const uintptr_t a = ((uintptr_t)t.data + pg - 1) & ~(pg - 1), b = ((uintptr_t)t.data + t.nbytes) & ~(pg - 1);
+        if (b > a) madvise((void*)a, b - a, MADV_DONTNEED);
+    }
     size_t bytes() const { return size_; }   // whole file: an upper bound on uploaded weights
 
     ModelMeta meta;

@@ -204,17 +204,20 @@ static void run_reply(DeviceModel& model, Tokenizer& tok, const Nnb& nnb,
     // Progress while reading, so a long read is never mistaken for a hang: the app kills an engine
     // that prints nothing for 180 s, and one token here costs as much as one decode step.
     auto last = t0;
-    for (size_t i = keep; i + 1 < ids.size(); ++i) {
+    for (size_t i = keep; i + 1 < ids.size();) {
         if (can_stop && stop_requested()) { stopped = true; break; }
-        model.forward(ids[i], pos++, false);
-        if (cached) cached->push_back(ids[i]);
+        const int took = model.read_prompt(&ids[i], (int)(ids.size() - 1 - i), pos);
+        if (cached) cached->insert(cached->end(), ids.begin() + i, ids.begin() + i + took);
+        pos += took;
+        i += took;
         auto now = clk::now();
         if (now - last > std::chrono::seconds(5)) {
-            fprintf(stderr, "[prefill] %d/%d\n", (int)(i + 1 - keep), feed);
+            fprintf(stderr, "[prefill] %d/%d\n", (int)(i - keep), feed);
             fflush(stderr);
             last = now;
         }
     }
+    model.drain();   // so the prompt time is the GPU's, and a stopped prompt leaves nothing running
     auto t1 = clk::now();
     int produced = 0;
     for (int i = 0; !stopped && i < n_gen && pos < DeviceModel::CTX_CAP; ++i) {
@@ -408,7 +411,7 @@ int main(int argc, char** argv) {
     // so batching (which only amortizes weight streaming) does the same
     // issue-bound op count with worse register pressure. A true GEMM tile
     // would win but hits the Adreno register cliff. Sequential prefill:
-    for (size_t i = 0; i + 1 < ids.size(); ++i) model.forward(ids[i], pos++, false);
+    while (pos + 1 < (int)ids.size()) pos += model.read_prompt(&ids[pos], (int)ids.size() - 1 - pos, pos);
     // NOTE: enqueue-ahead with a lagged argmax read was tried and measured
     // a NO-OP — the token chain is GPU-serial (step i+1's gather needs
     // step i's argmax), so there is no cross-token overlap to reclaim.
