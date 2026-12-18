@@ -57,6 +57,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <chrono>
 
@@ -86,6 +87,17 @@ static bool read_input_ids_bin(const std::string& path, std::vector<int32_t>& ou
 // go through MODEL_CONFIG::runtime_image_size() / runtime_num_image_placeholders().
 // MUST live inside the MODEL_CONFIG namespace — the header declares it there.
 namespace MODEL_CONFIG { int g_runtime_image_size = 384; }
+
+// Body of a length-prefixed host command: n bytes, then the rest of that line.
+static bool read_blob(std::istream& in, long n, std::string& out) {
+    if (n < 0 || n > (1L << 22)) return false;
+    out.assign((size_t)n, '\0');
+    if (n > 0) in.read(&out[0], n);
+    if (in.gcount() != n && n > 0) return false;
+    std::string rest;
+    std::getline(in, rest);
+    return true;
+}
 
 int main(int argc, char** argv) {
     // Argument parsing: positional "prompt" + optional flags.
@@ -221,6 +233,16 @@ int main(int argc, char** argv) {
     // Plain text lines are tokenized as a follow-up user turn that reuses the
     // existing KV cache (KV_CACHE_MAX_LEN=2048 in llama_sdpa_attention.cpp).
     // Token-budget guard exits the turn early if total_pos approaches the cap.
+    //
+    // Conversation commands (the host app's conversation protocol 2, as in
+    // bonsai-27b). They start at the first /newchat; a host that never sends it
+    // gets exactly the behaviour above.
+    //   /newchat                    forget the conversation and its photo
+    //   /system <n>\n<n bytes>\n    accepted and ignored (this model never had one)
+    //   /hist U|A <n>\n<n bytes>\n  replay an earlier turn
+    //   /params <maxTokens> [x]     reply length
+    //   /reset                      a new turn begins; the conversation and its photo stay
+    // Follow-ups continue from the KV cache and cost only their own tokens.
     if (interactive_mode) {
         if (!tokenizer_ok) {
             NNOPT_ERROR("--interactive needs weights/tokenizer_vocab.bin");
@@ -256,13 +278,16 @@ int main(int argc, char** argv) {
         // Per-turn cap on decoded tokens. Honors `--max-tokens N` from argv
         // (positional max_new_tokens parses to the same variable) — falls
         // back to a safe default if the caller didn't override.
-        const int         MAX_DECODE_PER_TURN = (max_new_tokens > 0 ? max_new_tokens : 128);
+        int               MAX_DECODE_PER_TURN = (max_new_tokens > 0 ? max_new_tokens : 128);
         constexpr int     KV_CACHE_LIMIT = 2048;   // matches llama_sdpa_attention.cpp:43
         constexpr int     KV_HEADROOM = 256;
 
         int  total_pos = 0;
         bool image_loaded = false;
         int  turn = 0;
+        bool session = false;                      // a /newchat was seen
+        std::vector<Tokenizer::ChatTurn> talk;     // session: the turns so far
+        int  photo_turn = -1;                      // session: the turn that showed the photo
 
         std::fprintf(stderr,
                      "ready. commands:\n"
@@ -301,11 +326,38 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 image_loaded = true;
+                photo_turn = -1;   // session: shown in the next turn, after the replayed ones
                 std::fprintf(stderr, "▶ loaded %s (%dx%d)\n", path.c_str(), img.W, img.H);
                 std::fflush(stderr);
                 continue;
             }
 
+            if (line == "/newchat") {
+                session = true;
+                model.reset_conversation();
+                total_pos = 0; image_loaded = false; photo_turn = -1;
+                talk.clear();
+                std::fprintf(stderr, "▶ new conversation\n");
+                continue;
+            }
+            if (session && line.rfind("/system ", 0) == 0) {
+                std::string ignored;
+                if (!read_blob(std::cin, std::atol(line.c_str() + 8), ignored)) break;
+                continue;
+            }
+            if (session && line.rfind("/hist ", 0) == 0) {
+                char role = 'U'; long n = -1; std::string text;
+                if (std::sscanf(line.c_str() + 6, " %c %ld", &role, &n) != 2 ||
+                    !read_blob(std::cin, n, text)) break;
+                talk.push_back({role == 'A' ? 'A' : 'U', text});
+                continue;
+            }
+            if (session && line.rfind("/params ", 0) == 0) {
+                const int n = std::atoi(line.c_str() + 8);
+                if (n > 0) MAX_DECODE_PER_TURN = n;
+                continue;
+            }
+            if (session && line == "/reset") continue;
             if (line == "/reset") {
                 model.reset_conversation();
                 total_pos = 0;
@@ -315,17 +367,43 @@ int main(int argc, char** argv) {
             }
             if (line == "/quit" || line == "/exit") break;
 
-            if (total_pos > KV_CACHE_LIMIT - KV_HEADROOM) {
+            std::vector<int32_t> ids;
+            if (session) {
+                // Must fit: this turn, its reply, and what the cache already holds.
+                const int room = KV_CACHE_LIMIT - 8 - std::min(MAX_DECODE_PER_TURN, KV_CACHE_LIMIT / 2);
+                if (total_pos > 0) ids = tok.build_vlm_followup_user_turn(line);
+                if (total_pos == 0 || total_pos + (int)ids.size() > room) {
+                    // Start over from the text, leaving out the oldest turns that do not
+                    // fit. The photo's features are still held, so it is shown again.
+                    total_pos = 0;
+                    std::vector<Tokenizer::ChatTurn> turns = talk;
+                    turns.push_back({'U', line});
+                    if (image_loaded && photo_turn < 0) photo_turn = (int)turns.size() - 1;
+                    while (true) {
+                        ids = tok.build_vlm_chat(turns, image_loaded ? photo_turn : -1);
+                        if ((int)ids.size() <= room || turns.size() < 3) break;
+                        turns.erase(turns.begin(), turns.begin() + 2);
+                        talk.erase(talk.begin(), talk.begin() + 2);
+                        if (image_loaded) photo_turn = std::max(0, photo_turn - 2);
+                    }
+                    if ((int)ids.size() > room) {
+                        std::fprintf(stderr, "turn failed: message too long (%zu tokens, room for %d), no reply is printed\n",
+                                     ids.size(), room);
+                        std::fprintf(stderr, "✓ turn %d  (not run)\n", ++turn);
+                        std::fflush(stderr);
+                        continue;
+                    }
+                }
+            } else if (total_pos > KV_CACHE_LIMIT - KV_HEADROOM) {
                 std::fprintf(stderr,
                              "context full (pos=%d, max=%d). /reset to continue.\n",
                              total_pos, KV_CACHE_LIMIT);
                 continue;
             }
 
-            std::vector<int32_t> ids =
-                (total_pos == 0)
-                ? tok.build_vlm_prompt(image_loaded, line)
-                : tok.build_vlm_followup_user_turn(line);
+            if (!session)
+                ids = (total_pos == 0) ? tok.build_vlm_prompt(image_loaded, line)
+                                       : tok.build_vlm_followup_user_turn(line);
 
             if (ids.empty()) {
                 std::fprintf(stderr, "tokenize produced no ids — try different text\n");
@@ -366,6 +444,7 @@ int main(int argc, char** argv) {
                 generated.push_back(next);
                 std::cout << tok.decode(std::vector<int32_t>{next}) << std::flush;
                 int start_pos = total_pos + (int)ids.size() + step;
+                if (start_pos >= KV_CACHE_LIMIT) break;   // the cache has no row for another token
                 logits = model.forward(std::vector<int32_t>{next}, start_pos);
             }
             auto t_decode_1 = std::chrono::steady_clock::now();
@@ -373,6 +452,10 @@ int main(int argc, char** argv) {
 
             total_pos += (int)ids.size() + (int)generated.size();
             turn++;
+            if (session) {
+                talk.push_back({'U', line});
+                talk.push_back({'A', tok.decode(generated)});
+            }
 
             double prefill_s = std::chrono::duration<double>(t_prefill_1 - t_prefill_0).count();
             double decode_s  = std::chrono::duration<double>(t_decode_1  - t_decode_0).count();
