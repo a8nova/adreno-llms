@@ -74,6 +74,36 @@ static inline void cpu_gemv_rows(const uint8_t* w, int src_row0, int ncpu,
 
 void DeviceModel::run_gemv_b(QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot,
                 int row_off, int M) {
+    if (mali_.active()) {
+        auto old = [&](cl_mem ref) {
+            run_xsum_b_old(x, K, M);
+            run_gemv_b_old(W, x, ref, N, K, Ntot, row_off, M);
+            return true;
+        };
+        if (mali_.gemv(W.bits, W.scales, out, N, K, Ntot, row_off, 0, M, old)) return;
+        run_xsum_b_old(x, K, M);
+    }
+    run_gemv_b_old(W, x, out, N, K, Ntot, row_off, M);
+}
+
+void DeviceModel::run_gemv(QW& W, cl_mem x, cl_mem out, int N, int K, int out_off,
+              int n_dispatch) {
+    if (n_dispatch < 0) n_dispatch = N;
+    if (mali_.active()) {
+        auto old = [&](cl_mem ref) {
+            run_xsum_old(x, K);
+            run_gemv_old(W, x, ref, N, K, 0, N);
+            return true;
+        };
+        if (n_dispatch == N &&
+            mali_.gemv(W.bits, W.scales, out, N, K, N, 0, out_off, 1, old)) return;
+        run_xsum_old(x, K);
+    }
+    run_gemv_old(W, x, out, N, K, out_off, n_dispatch);
+}
+
+void DeviceModel::run_gemv_b_old(QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot,
+                int row_off, int M) {
     int a = 0;
     arg(k_gemv_b_, a++, sizeof(cl_mem), &W.bits, "gb.Wb");
     arg(k_gemv_b_, a++, sizeof(cl_mem), &W.scales, "gb.Ws");
@@ -88,9 +118,8 @@ void DeviceModel::run_gemv_b(QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot
     run1(k_gemv_b_, ((size_t)N + 63) / 64 * 64, 64, "gemv_b");
 }
 
-void DeviceModel::run_gemv(QW& W, cl_mem x, cl_mem out, int N, int K, int out_off,
+void DeviceModel::run_gemv_old(QW& W, cl_mem x, cl_mem out, int N, int K, int out_off,
               int n_dispatch) {
-    if (n_dispatch < 0) n_dispatch = N;
     // Hybrid: fat GEMVs (gate/up, logits) take the LUT kernel (v7,
     // 2048 rows/WG amortizes the LUT build); narrow ones stay on v4.
     // v7 LUT measured 2.2x WORSE (lmem bank conflicts on random

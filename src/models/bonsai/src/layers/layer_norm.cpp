@@ -3,6 +3,16 @@
 #include "model.h"
 
 void DeviceModel::run_xsum_b(cl_mem x, int K, int M) {
+    if (mali_.active()) mali_.set_input(x, K, M);   // quantized in the next GEMV
+    else run_xsum_b_old(x, K, M);
+}
+
+void DeviceModel::run_xsum(cl_mem x, int K) {
+    if (mali_.active()) mali_.set_input(x, K, 1);
+    else run_xsum_old(x, K);
+}
+
+void DeviceModel::run_xsum_b_old(cl_mem x, int K, int M) {
     int a = 0;
     arg(k_xsum_b_, a++, sizeof(cl_mem), &x, "xb.x");
     arg(k_xsum_b_, a++, sizeof(cl_mem), &xsump_, "xb.o");
@@ -11,7 +21,7 @@ void DeviceModel::run_xsum_b(cl_mem x, int K, int M) {
     run2(k_xsum_b_, ((size_t)(K / 64) + 63) / 64 * 64, M, "xsum_b");
 }
 
-void DeviceModel::run_xsum(cl_mem x, int K) {
+void DeviceModel::run_xsum_old(cl_mem x, int K) {
     if (no_xsum_) return;   // v4xor folds the sign; no pre-pass needed
     int a = 0;
     arg(k_xsum_, a++, sizeof(cl_mem), &x, "xs.x");

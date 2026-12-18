@@ -53,6 +53,10 @@ DeviceModel::DeviceModel(const Nnb& nnb, OpenCLContext& ocl, const std::string& 
         hout_.resize((size_t)(2 * m_.ffn * hybrid_frac_) + 256);
         fprintf(stderr, "[hybrid] CPU+GPU on: frac=%.2f threads=%d\n",
                 hybrid_frac_, hybrid_threads_);
+    } else if (!no_xsum_ && !use_img_) {
+        mali_.init(ocl_.context(), ocl_.device(), ocl_.queue(), kdir, ES == 2,
+                   std::max({m_.hidden, m_.ffn, m_.heads * m_.head_dim}), M_MAX);
+        if (kprof_.on) mali_.on_launch = [this](cl_kernel k) { return kprof_.next(k); };
     }
 }
 

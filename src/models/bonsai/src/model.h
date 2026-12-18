@@ -22,6 +22,7 @@
 #include "nnb.h"             // Nnb / Tensor / ModelMeta
 #include "q1.h"              // half_to_float / float_to_half
 #include "opencl_context.h"
+#include "q1_mali.h"
 #include "long_ctx_diag.h"
 
 // BONSAI_PROF=1: clFinish-bracketed wall time per op family (the honest
@@ -149,6 +150,14 @@ class DeviceModel {
     void run_gemv_b(QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot,
                     int row_off, int M);
     void run_xsum_b(cl_mem x, int K, int M);
+    // On Mali, run_xsum*/run_gemv* go through mali_ (src/q1_mali.h). The *_old versions are the
+    // kernels every other GPU uses, and the reference and fallback on Mali.
+    void run_xsum_b_old(cl_mem x, int K, int M);
+    void run_xsum_old(cl_mem x, int K);
+    void run_gemv_b_old(QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot,
+                        int row_off, int M);
+    void run_gemv_old(QW& W, cl_mem x, cl_mem out, int N, int K, int out_off,
+                      int n_dispatch);
     void run_gather_b(QW& W, cl_mem out, int M, int K);
     void run_rope_m(cl_mem qb, cl_mem kb, int NH, int KH, int D, int M);
     void run_scores_m(cl_mem qb, cl_mem kc, int NH, int KH, int D, int M,
@@ -183,6 +192,7 @@ class DeviceModel {
     void run_add(cl_mem acc, cl_mem b, int n);
     void run_argmax(int N);
 
+    Q1Mali mali_;
     OpProf prof_;
     const Nnb& nnb_;
     const ModelMeta& m_;
