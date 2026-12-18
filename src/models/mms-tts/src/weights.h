@@ -73,6 +73,9 @@ private:
     uint8_t* mapped_ = nullptr;
     size_t mapped_size_ = 0;
     int mapped_fd_ = -1;
+    bool mapped_is_file_ = false;   // a real file mapping, not the malloc fallback
+
+    void read_ahead(size_t offset, size_t size) const;
 
     struct TensorMeta {
         size_t offset;
