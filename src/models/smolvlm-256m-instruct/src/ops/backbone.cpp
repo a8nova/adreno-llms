@@ -621,7 +621,33 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
     }
     NNOPT_LAYER_CHECK("model_text_model_norm", queue, normed_final, (size_t)seq_len * (size_t)hidden);
 
-    // ── lm_head logits over full sequence ──
+    // ── lm_head ──
+    // Only the last prompt row is ever read, so only that row goes through the
+    // 49280-wide output layer. Layer dumps (debug builds) still get every row.
+    int lm_rows = seq_len;
+#ifdef NNOPT_DEBUG
+    const bool last_row_only = seq_len > 1 && !nnopt_debug_layers_enabled();
+#else
+    const bool last_row_only = seq_len > 1;
+#endif
+    if (last_row_only) {
+        const size_t row = (size_t)hidden * sizeof(nnopt_storage_t);
+        cl_int err = CL_SUCCESS;
+        cl_mem last = clCreateBuffer(cl_ctx.context(), CL_MEM_READ_WRITE, row, nullptr, &err);
+        if (err != CL_SUCCESS || !last) {
+            NNOPT_ERROR_FMT("model_forward_graph: last-row buffer failed (%d)", (int)err);
+            return fail();
+        }
+        err = clEnqueueCopyBuffer(queue, normed_final, last, (size_t)(seq_len - 1) * row, 0, row,
+                                  0, nullptr, nullptr);
+        clReleaseMemObject(normed_final);
+        normed_final = last;
+        if (err != CL_SUCCESS) {
+            NNOPT_ERROR_FMT("model_forward_graph: last-row copy failed (%d)", (int)err);
+            return fail();
+        }
+        lm_rows = 1;
+    }
     {
         // NOTE: weight key is top-level (no "model." prefix) in weights/model.meta.json.
         cl_mem W = weights.get_buffer("lm_head.weight");
@@ -631,7 +657,7 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
         }
 
         cl_int err = CL_SUCCESS;
-        const size_t logits_elems = (size_t)seq_len * (size_t)vocab;
+        const size_t logits_elems = (size_t)lm_rows * (size_t)vocab;
         // Note: logits_all persistence was tried and slightly regressed
         // (-5%) on Adreno 620 — likely cache-locality. Keep per-call alloc.
         (void)s_logits_all_decode;
@@ -650,7 +676,7 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
         // ~13% of the per-token wallclock and the only big weight still
         // routed through CLBlast Hgemm (which is dispatch-bound at M=1).
         bool lm_head_done = false;
-        if (seq_len == 1) {
+        if (lm_rows == 1) {
             auto wia = get_or_create_weight_image_array(cl_ctx.context(), queue,
                                                        W, vocab, hidden);
             if (wia.image) {
@@ -661,19 +687,19 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
             }
         }
         if (!lm_head_done) {
-            if (!pytorch_linear(queue, /*M=*/seq_len, /*N=*/vocab, /*K=*/hidden, normed_final, W, logits_all)) {
+            if (!pytorch_linear(queue, /*M=*/lm_rows, /*N=*/vocab, /*K=*/hidden, normed_final, W, logits_all)) {
                 NNOPT_ERROR("model_forward_graph: pytorch_linear lm_head failed");
                 return fail();
             }
         }
 #else
-        if (!pytorch_linear(queue, /*M=*/seq_len, /*N=*/vocab, /*K=*/hidden, normed_final, W, logits_all)) {
+        if (!pytorch_linear(queue, /*M=*/lm_rows, /*N=*/vocab, /*K=*/hidden, normed_final, W, logits_all)) {
             NNOPT_ERROR("model_forward_graph: pytorch_linear lm_head failed");
             return fail();
         }
 #endif
         NNOPT_PROFILE_END(queue, "40_lm_head");
-        NNOPT_LAYER_CHECK("lm_head", queue, logits_all, (size_t)seq_len * (size_t)vocab);
+        NNOPT_LAYER_CHECK("lm_head", queue, logits_all, (size_t)lm_rows * (size_t)vocab);
     }
 
     // ── Read last-row logits to host as float32 ──
@@ -686,7 +712,7 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
         && !nnopt_debug_layers_enabled()
 #endif
        ) {
-      const size_t row_off_bytes = (size_t)(seq_len - 1) * (size_t)vocab * sizeof(nnopt_storage_t);
+      const size_t row_off_bytes = (size_t)(lm_rows - 1) * (size_t)vocab * sizeof(nnopt_storage_t);
       cl_int e0 = CL_SUCCESS;
       cl_mem idx_buf = clCreateBuffer(cl_ctx.context(), CL_MEM_READ_WRITE, sizeof(int32_t), nullptr, &e0);
       if (e0 == CL_SUCCESS && idx_buf) {
@@ -726,7 +752,7 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
 #endif
     NNOPT_PROFILE_BEGIN(queue, "50_logits_d2h");
     {
-        const size_t row_off_elems = (size_t)(seq_len - 1) * (size_t)vocab;
+        const size_t row_off_elems = (size_t)(lm_rows - 1) * (size_t)vocab;
         const size_t row_off_bytes = row_off_elems * sizeof(nnopt_storage_t);
 
 #ifdef NNOPT_USE_FP16
