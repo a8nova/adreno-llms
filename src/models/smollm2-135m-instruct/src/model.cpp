@@ -535,16 +535,36 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     clReleaseMemObject(hidden);
     if (!final_hidden) { clReleaseProgram(utils_program); return {}; }
 
-    // lm_head over full sequence (LM-HEAD-01)
-    cl_mem logits_buf = lm_head_->forward(queue, final_hidden, seq_len);
+    // lm_head: only the last prompt row is ever read, so only that row goes
+    // through the 49152-wide output layer (layer dumps still get every row).
+    int lm_rows = seq_len;
+#ifndef NNOPT_DEBUG
+    if (seq_len > 1) {
+        const size_t row = (size_t)MODEL_CONFIG::HIDDEN_SIZE * sizeof(nnopt_storage_t);
+        cl_mem last = clCreateBuffer(cl_ctx_.context(), CL_MEM_READ_WRITE, row, nullptr, &err);
+        if (err == CL_SUCCESS && last)
+            err = clEnqueueCopyBuffer(queue, final_hidden, last, (size_t)(seq_len - 1) * row, 0, row,
+                                      0, nullptr, nullptr);
+        clReleaseMemObject(final_hidden);
+        final_hidden = last;
+        if (err != CL_SUCCESS || !last) {
+            NNOPT_ERROR_FMT("last prompt row copy failed: %d", err);
+            if (last) clReleaseMemObject(last);
+            clReleaseProgram(utils_program);
+            return {};
+        }
+        lm_rows = 1;
+    }
+#endif
+    cl_mem logits_buf = lm_head_->forward(queue, final_hidden, lm_rows);
     clReleaseMemObject(final_hidden);
     if (!logits_buf) { clReleaseProgram(utils_program); return {}; }
-    NNOPT_LAYER_CHECK("lm_head", queue, logits_buf, (size_t)seq_len * MODEL_CONFIG::VOCAB_SIZE);
+    NNOPT_LAYER_CHECK("lm_head", queue, logits_buf, (size_t)lm_rows * MODEL_CONFIG::VOCAB_SIZE);
 
     // Read last token logits back to host
     std::vector<float> logits((size_t)MODEL_CONFIG::VOCAB_SIZE);
     const size_t row_bytes = (size_t)MODEL_CONFIG::VOCAB_SIZE * sizeof(nnopt_storage_t);
-    const size_t off_bytes = (size_t)(seq_len - 1) * row_bytes;
+    const size_t off_bytes = (size_t)(lm_rows - 1) * row_bytes;
 
 #ifdef NNOPT_USE_FP16
     std::vector<nnopt_storage_t> tmp((size_t)MODEL_CONFIG::VOCAB_SIZE);
