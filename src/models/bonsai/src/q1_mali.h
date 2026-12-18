@@ -9,6 +9,7 @@
 // always possible.
 //
 // Env: BONSAI_MALI=0/1 forces it off/on. BONSAI_MALI_AB=8 uses 8-bit activations (faster, coarser).
+//      BONSAI_MALI_POP=0/1 picks the dot product or the bit-plane kernels.
 //      BONSAI_MALI_CFG="rpl,wg,wpt" overrides the geometry. BONSAI_MALI_CHECK=0 skips the check.
 #pragma once
 #include <functional>
@@ -52,7 +53,7 @@ class Q1Mali {
 
     cl_context ctx_ = nullptr; cl_device_id dev_ = nullptr; cl_command_queue q_ = nullptr;
     std::string src_, gpu_;
-    bool on_ = false, fp16_ = false, lut_ = false, check_ = true, forced_geom_ = false;
+    bool on_ = false, fp16_ = false, pop_ = false, big_ = false, check_ = true, forced_geom_ = false;
     int ab_ = 16, max_k_ = 0, max_m_ = 1;
     Geom forced_{4, 64, 1};
     cl_mem x_ = nullptr, xq_ = nullptr, xs_ = nullptr;
