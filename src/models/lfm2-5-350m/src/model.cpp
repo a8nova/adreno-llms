@@ -810,6 +810,18 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
   const int past = (n_past > 0) ? std::min(n_past, total - 1) : 0;
   const std::vector<int32_t> prefill_ids(prompt_ids.begin() + past, prompt_ids.end());
 
+  // Full prefill = a new sequence. The KV cache needs no reset (positions from 0 are overwritten and
+  // attention only reads up to the current length), but the LFM2 short-conv state carries the last
+  // L-1 inputs of the PREVIOUS request in serve mode, which would leak into this one's first tokens.
+  if (past == 0) {
+    for (int i = 0; i < num_layers_; ++i) {
+      if (layer_has_convolution(i) && conv_[i] && !conv_[i]->reset_state(cl_ctx_.queue())) {
+        NNOPT_ERROR("generate(): conv state reset failed");
+        return ids;
+      }
+    }
+  }
+
   // GPU argmax fast path: pure greedy means temperature<=0 and rep_penalty==1.
   // Top-k / top-p are inapplicable at temperature=0 anyway. Anything else
   // falls back to the host-side sampler (which needs the full logits row).
