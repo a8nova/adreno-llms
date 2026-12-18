@@ -133,6 +133,15 @@ bool nnopt_register_int8_weight(cl_mem W_int8, cl_mem scale_fp16, int N, int K);
 // Times gemv_m1_q4_buf_t across (WG_SIZE x Q4_NOUT) against the real weights and
 // checks each against the shipped kernel. Results go to stderr -> logcat.
 void nnopt_q4_sweep(cl_command_queue queue);
+// Mali q4 GEMV geometry sweep (NNOPT_MALI_SWEEP=1, or =q for a smaller grid).
+void nnopt_mali_q4_sweep(cl_command_queue queue);
+// True when the Mali q4 GEMV path is active for this queue's device (see utils.cpp).
+bool nnopt_mali_q4_active(cl_command_queue queue);
+// CL_DEVICE_NAME contains "Mali" (case-insensitive).
+bool nnopt_device_is_mali(cl_command_queue queue);
+// M=1 SwiGLU for q4 weights on the Mali path: out[N] = silu(W1 x) * (W3 x) in one dispatch.
+// Returns false (caller runs the unfused path) when not applicable or not verified.
+bool pytorch_linear_q4_swiglu(cl_command_queue queue, int N, int K, cl_mem x, cl_mem W1, cl_mem W3, cl_mem out);
 
 bool nnopt_register_q4_weight(cl_mem W_q4, cl_mem scale_fp16, int N, int K);
 

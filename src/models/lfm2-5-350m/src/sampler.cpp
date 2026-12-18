@@ -43,20 +43,38 @@ int Sampler::sample(std::vector<float>& logits,
             std::max_element(logits.begin(), logits.end()) - logits.begin());
     }
 
-    // 3. Apply temperature
-    for (auto& l : logits) l /= config_.temperature;
-
-    // 4. Build sorted index for top-k / top-p filtering
-    std::vector<int> indices(logits.size());
-    std::iota(indices.begin(), indices.end(), 0);
-    std::sort(indices.begin(), indices.end(),
-              [&](int a, int b) { return logits[a] > logits[b]; });
-
-    // 5. Top-k: keep only the k highest logits
-    int keep = static_cast<int>(logits.size());
+    // 3+4. Top-k selection. Only the kept candidates are ever used, so find them in ONE
+    // linear pass with a small sorted list instead of sorting all V=65536 indices per
+    // token (the full sort cost several ms of host time per token on budget CPUs while
+    // the GPU sat idle). Temperature is a positive scale, so it does not change the order
+    // and is applied to the kept logits only, with the same float ops as before.
+    // Ties are broken by token id (lower id first) so the result is deterministic.
+    const int V = static_cast<int>(logits.size());
+    int keep = V;
     if (config_.top_k > 0 && config_.top_k < keep) {
         keep = config_.top_k;
     }
+    auto by_logit = [&](int a, int b) {
+        return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+    };
+    std::vector<int> indices;
+    if (keep < V) {
+        indices.reserve(keep + 1);
+        float thr = -INFINITY;   // logit of the current k-th candidate once the list is full
+        for (int i = 0; i < V; ++i) {
+            const float v = logits[i];
+            // A later index with an EQUAL logit never beats an earlier one (id tie-break).
+            if ((int)indices.size() == keep && !(v > thr)) continue;
+            indices.insert(std::upper_bound(indices.begin(), indices.end(), i, by_logit), i);
+            if ((int)indices.size() > keep) indices.pop_back();
+            if ((int)indices.size() == keep) thr = logits[indices.back()];
+        }
+    } else {
+        indices.resize(V);
+        std::iota(indices.begin(), indices.end(), 0);
+        std::sort(indices.begin(), indices.end(), by_logit);
+    }
+    for (int i = 0; i < keep; ++i) logits[indices[i]] /= config_.temperature;
 
     // 6. Softmax over kept logits
     float max_val = logits[indices[0]];

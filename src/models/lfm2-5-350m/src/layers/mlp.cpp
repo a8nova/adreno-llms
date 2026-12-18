@@ -97,6 +97,12 @@ cl_mem Mlp::forward(cl_command_queue queue, cl_mem x, int seq_len) {
   const int H = MODEL_CONFIG::HIDDEN_SIZE;
   const int I = intermediate_size_;
 
+  // Mali q4 decode: gate + up + silu*mul in one dispatch (falls through when unavailable).
+  if (seq_len == 1 && pytorch_linear_q4_swiglu(queue, I, H, x, w1_, w3_, buf_gate_)) {
+    if (!pytorch_linear(queue, seq_len, H, I, buf_gate_, w2_, buf_out_)) return nullptr;
+    return buf_out_;  // BORROWED
+  }
+
   // gate = w1(x)  → buf_gate_
   if (!pytorch_linear(queue, seq_len, I, H, x, w1_, buf_gate_)) return nullptr;
 
