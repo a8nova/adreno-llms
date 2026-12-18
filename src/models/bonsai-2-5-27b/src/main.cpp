@@ -776,7 +776,15 @@ static void forward(const int * toks, int T, int pos0, bool fp16acc, const float
         // token embedding: host lookup of the packed latent row, inverse Hadamard on the GPU
         const Tensor & E = M.get("token_embd.weight");
         const int row_bytes = M.n_embd / 256 * M.sb;
-        std::vector<float> zall((size_t)T * M.n_embd);
+        // The upload is non-blocking, so its source must live until it has run: a local vector is freed
+        // at the end of this block, and some drivers (Mali) copy only when the command executes. Eight
+        // slots let the host stay eight batches ahead before it waits.
+        static struct { std::vector<float> z; cl_event ev = nullptr; } ring[8];
+        static unsigned ring_next = 0;
+        auto & slot = ring[ring_next++ % 8];
+        if (slot.ev) { CK(clWaitForEvents(1, &slot.ev)); clReleaseEvent(slot.ev); slot.ev = nullptr; }
+        std::vector<float> & zall = slot.z;
+        zall.resize((size_t)T * M.n_embd);
         for (int t = 0; t < T; ++t) {
             const uint8_t * r = M.map + E.file_off + (size_t)toks[t] * row_bytes;
             float * z = zall.data() + (size_t)t * M.n_embd;
@@ -800,7 +808,7 @@ static void forward(const int * toks, int T, int pos0, bool fp16acc, const float
                 }
             }
         }
-        CK(clEnqueueWriteBuffer(cl.q, B.emb, CL_FALSE, 0, zall.size() * 4, zall.data(), 0, nullptr, nullptr));
+        CK(clEnqueueWriteBuffer(cl.q, B.emb, CL_FALSE, 0, zall.size() * 4, zall.data(), 0, nullptr, &slot.ev));
         const Tensor & S = M.get("hadamard.signs");
         launch("had_inv", (size_t)T * (M.n_embd / 1024) * 256, 256, B.emb, S.buf, (int)(S.off / 4), B.x, M.n_embd);
     }
