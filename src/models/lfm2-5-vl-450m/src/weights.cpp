@@ -166,6 +166,14 @@ void Weights::advise_dontneed(size_t offset, size_t nbytes) {
     }
 }
 
+void Weights::read_ahead(size_t offset, size_t nbytes) const {
+    if (!mmap_backed_ || mapped_fd_ < 0) return;
+    // In steps: kernels cap a single read-ahead request at a few hundred KB.
+    constexpr size_t kStep = 512 * 1024;
+    for (size_t o = 0; o < nbytes; o += kStep)
+        posix_fadvise(mapped_fd_, (off_t)(offset + o), (off_t)std::min(kStep, nbytes - o), POSIX_FADV_WILLNEED);
+}
+
 Weights::~Weights() {
     if (mapped_ != nullptr && mapped_ != MAP_FAILED) {
         munmap(mapped_, mapped_size_);
@@ -226,8 +234,9 @@ bool Weights::load(const std::string& bin_path, const std::string& meta_path, cl
         std::ifstream bin_file(bin_path, std::ios::binary);
         bin_file.read(reinterpret_cast<char*>(mapped_), mapped_size_);
     } else {
-        // Tensor reads are sparse and order-independent — tell the kernel.
-        madvise(mapped_, mapped_size_, MADV_RANDOM);
+        // Every tensor is copied to the GPU once, so let the kernel read ahead. MADV_RANDOM turned
+        // read-ahead off: with the file not in the page cache the load ran in 4 KB pieces.
+        madvise(mapped_, mapped_size_, MADV_SEQUENTIAL);
         mmap_backed_ = true;  // safe to MADV_DONTNEED per-tensor after GPU upload
     }
     NNOPT_CHECKPOINT("weights: mmap complete (resident set will grow on demand)");
@@ -501,6 +510,7 @@ cl_mem Weights::get_buffer(const std::string& key, bool optional) {
         return nullptr;
     }
 
+    read_ahead(meta.offset, meta.size_bytes);
     cl_int err = CL_SUCCESS;
     meta.buffer = tracked_clCreateBuffer(
         ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
