@@ -195,6 +195,54 @@ static bool read_input_ids_bin(const std::string& path, std::vector<int32_t>& ou
     return f.good() || f.eof();
 }
 
+// The text encoder's attention kernel keeps one score per token in a fixed array
+// of 512. Longer input wrote past it: on Mali the GPU job failed and the sound never
+// came. Cut long text into parts that fit, at the end of a sentence if possible, else
+// at a comma, else at a space. Text that already fits is returned unchanged.
+static std::vector<std::string> split_long_text(const std::string& text, Tokenizer& tok) {
+    constexpr size_t kMaxTokens = 500;
+    std::vector<std::string> out;
+    std::string rest = text;
+    while (!rest.empty()) {
+        if (tok.encode(rest).size() <= kMaxTokens) { out.push_back(rest); break; }
+        auto char_start = [&](size_t i) {            // back up to a UTF-8 character start
+            while (i > 0 && i < rest.size() && ((unsigned char)rest[i] & 0xC0) == 0x80) --i;
+            return i;
+        };
+        size_t lo = 0, hi = rest.size();             // longest prefix that fits
+        while (hi - lo > 1) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (tok.encode(rest.substr(0, char_start(mid))).size() <= kMaxTokens) lo = mid; else hi = mid;
+        }
+        const size_t fit = char_start(lo);
+        if (fit == 0) break;
+        static const char* const kSentence[] = {".", "!", "?", "\xD8\x9F", "\xDB\x94", "\xE0\xA5\xA4",
+                                                "\xE1\x8D\xA2", "\xE3\x80\x82", nullptr};
+        static const char* const kPause[] = {",", ";", ":", "\xD8\x8C", "\xD8\x9B", "\xE1\x8D\xA3",
+                                             "\xE3\x80\x81", nullptr};
+        static const char* const kSpace[] = {" ", nullptr};
+        size_t cut = 0;
+        for (const char* const* marks : {kSentence, kPause, kSpace}) {
+            for (const char* const* m = marks; *m; ++m) {
+                const size_t n = std::strlen(*m);
+                if (fit < n) continue;
+                size_t at = rest.rfind(*m, fit - n);
+                // An ASCII mark ends a phrase only before a space ("3.5", "10:30" do not).
+                while (n == 1 && **m != ' ' && at != std::string::npos && at + 1 < rest.size() && rest[at + 1] != ' ')
+                    at = at ? rest.rfind(*m, at - 1) : std::string::npos;
+                if (at != std::string::npos && at + n > cut) cut = at + n;
+            }
+            if (cut > fit / 4) break;                // do not cut a tiny piece off the front
+        }
+        if (cut <= fit / 4) cut = fit;
+        out.push_back(rest.substr(0, cut));
+        size_t next = cut;
+        while (next < rest.size() && rest[next] == ' ') ++next;
+        rest.erase(0, next);
+    }
+    return out;
+}
+
 int main(int argc, char** argv) {
     // Argument parsing: positional "prompt" + optional flags.
     //   ./binary "<prompt>" [max_new_tokens] [--token-ids <file>]
@@ -404,43 +452,55 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "\n> "); std::fflush(stderr);
             if (!std::getline(std::cin, line)) break;
             if (line.empty()) break;
-            auto in_ids = tok.encode(line);
-            if (in_ids.empty()) {
+            std::vector<std::vector<int32_t>> pieces;
+            for (const std::string& part : split_long_text(line, tok)) {
+                auto ids = tok.encode(part);
+                if (!ids.empty()) pieces.emplace_back(ids.begin(), ids.end());
+            }
+            if (pieces.empty()) {
                 std::fprintf(stderr, "no ids — try different text\n");
                 continue;
             }
             // Deterministic noise from seed+utt index so repeats are reproducible.
             GaussianRng rng(sampler_config.seed + (uint32_t)utt);
-            duration_noise_buf.assign(2 * in_ids.size(), 0.0f);
-            rng.fill(duration_noise_buf.data(), duration_noise_buf.size());
-            rng.fill(prior_noise_buf.data(), prior_noise_buf.size());
-
-            // VITS noise scaling. HF defaults: noise_scale=0.667 (prior z),
-            // noise_scale_w=0.8 (duration latent). Both are user-tunable in
-            // the see-and-say Configurations dialog. Apply by scaling the
-            // pre-filled noise buffers in place — no graph change needed
-            // since both ops just consume these buffers as the noise source.
-            if (tts_noise_scale_w != 1.0f) {
-                for (auto& v : duration_noise_buf) v *= tts_noise_scale_w;
-            }
-            if (tts_noise_scale != 1.0f) {
-                for (auto& v : prior_noise_buf) v *= tts_noise_scale;
-            }
-
-            std::fprintf(stderr, "▶ tokenize  T_chars=%zu  lang=%s  utt=%d\n",
-                         in_ids.size(),
-                         lang_code.empty() ? "(flat)" : lang_code.c_str(), utt);
-            std::fflush(stderr);
-
             std::vector<int16_t> utt_pcm;
-            auto t0 = std::chrono::steady_clock::now();
-            int rc = model.forward_graph(in_ids, duration_noise_buf, prior_noise_buf, utt_pcm);
-            auto t1 = std::chrono::steady_clock::now();
-            if (rc != 0 || utt_pcm.empty()) {
-                NNOPT_ERROR_FMT("forward_graph rc=%d pcm=%zu", rc, utt_pcm.size());
-                continue;
+            double fwd_ms = 0.0;
+            bool failed = false;
+            for (const auto& in_ids : pieces) {
+                duration_noise_buf.assign(2 * in_ids.size(), 0.0f);
+                rng.fill(duration_noise_buf.data(), duration_noise_buf.size());
+                rng.fill(prior_noise_buf.data(), prior_noise_buf.size());
+
+                // VITS noise scaling. HF defaults: noise_scale=0.667 (prior z),
+                // noise_scale_w=0.8 (duration latent). Both are user-tunable in
+                // the see-and-say Configurations dialog. Apply by scaling the
+                // pre-filled noise buffers in place — no graph change needed
+                // since both ops just consume these buffers as the noise source.
+                if (tts_noise_scale_w != 1.0f) {
+                    for (auto& v : duration_noise_buf) v *= tts_noise_scale_w;
+                }
+                if (tts_noise_scale != 1.0f) {
+                    for (auto& v : prior_noise_buf) v *= tts_noise_scale;
+                }
+
+                std::fprintf(stderr, "▶ tokenize  T_chars=%zu  lang=%s  utt=%d\n",
+                             in_ids.size(),
+                             lang_code.empty() ? "(flat)" : lang_code.c_str(), utt);
+                std::fflush(stderr);
+
+                std::vector<int16_t> part_pcm;
+                auto t0 = std::chrono::steady_clock::now();
+                int rc = model.forward_graph(in_ids, duration_noise_buf, prior_noise_buf, part_pcm);
+                auto t1 = std::chrono::steady_clock::now();
+                if (rc != 0 || part_pcm.empty()) {
+                    NNOPT_ERROR_FMT("forward_graph rc=%d pcm=%zu", rc, part_pcm.size());
+                    failed = true;
+                    break;
+                }
+                fwd_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                utt_pcm.insert(utt_pcm.end(), part_pcm.begin(), part_pcm.end());
             }
-            double fwd_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (failed) continue;
             double audio_ms = (double)utt_pcm.size() * 1000.0 / 16000.0;
             const int32_t sample_rate = 16000;
 

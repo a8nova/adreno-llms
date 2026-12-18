@@ -7,14 +7,17 @@
 #include "model_config.h"
 #include "profiler.h"
 #include "utils.h"  // nnopt_storage_t, nnopt_f16_to_f32
+#include "voc_tile_cl.h"
 
 #include <CL/cl.h>
 #include <clblast.h>
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -62,6 +65,19 @@ static cl_mem pool_acquire(cl_context ctx, size_t bytes) {
   if (err != CL_SUCCESS || !b) return nullptr;
   if (s_enabled) g_buf_pool_known.push_back({b, bytes});
   return b;
+}
+
+// Drop every idle buffer. Sizes are tied to the utterance length, so buffers from
+// a clip of another length are never reused and would pile up for the life of the
+// process. The driver keeps a buffer alive until queued work on it has finished.
+static void pool_trim() {
+  for (const auto& f : g_buf_pool_free) {
+    for (auto it = g_buf_pool_known.begin(); it != g_buf_pool_known.end(); ++it) {
+      if (it->first == f.second) { g_buf_pool_known.erase(it); break; }
+    }
+    clReleaseMemObject(f.second);
+  }
+  g_buf_pool_free.clear();
 }
 
 static bool pool_release(cl_mem b) {
@@ -597,6 +613,248 @@ static cl_mem conv1d_gemm_fused_bias_path(OpenCLContext& cl_ctx,
   return out;
 }
 
+// ── Bounded-memory convolutions ─────────────────────────────────────────────
+// im2col + GEMM needs C_in*K*L bytes per conv, twice (the matrix and CLBlast's
+// padded copy of it), and every copy stays alive until its GEMM has run on the
+// GPU. With the whole utterance in one matrix and ~80 convs queued at once, a
+// 15 s clip took 2.5 GB. Here the matrix is built a slice of columns at a time
+// and the host waits once the queued slices hold more than kInflightBytes.
+
+static size_t env_mb(const char* name, size_t def_mb) {
+  const char* e = std::getenv(name);
+  const long v = (e && *e) ? std::atol(e) : 0;
+  return (v > 0 ? (size_t)v : def_mb) << 20;
+}
+static size_t voc_tile_bytes() { static const size_t v = env_mb("NNOPT_VOC_TILE_MB", 8); return v; }
+static size_t voc_inflight_bytes() { static const size_t v = env_mb("NNOPT_VOC_INFLIGHT_MB", 32); return v; }
+static bool voc_tiled_enabled() {
+  static const bool on = [] { const char* e = std::getenv("NNOPT_VOC_TILE"); return !(e && e[0] == '0'); }();
+  return on;
+}
+
+struct Inflight { cl_event ev; size_t bytes; };
+static std::deque<Inflight> g_inflight;
+static size_t g_inflight_total = 0;
+
+static void inflight_drain(size_t limit) {
+  while (!g_inflight.empty() && g_inflight_total > limit) {
+    Inflight f = g_inflight.front();
+    g_inflight.pop_front();
+    clWaitForEvents(1, &f.ev);
+    clReleaseEvent(f.ev);
+    g_inflight_total -= f.bytes;
+  }
+}
+// Takes ownership of ev (the GEMM's completion event). The newest entry is never
+// waited on, so the GPU always has work queued.
+static void inflight_add(cl_command_queue queue, cl_event ev, size_t bytes) {
+  clFlush(queue);
+  if (!ev) return;
+  inflight_drain(voc_inflight_bytes());
+  g_inflight.push_back({ev, bytes});
+  g_inflight_total += bytes;
+}
+
+static cl_kernel voc_tile_kernel(OpenCLContext& cl_ctx, const char* name) {
+  static cl_program prog = nullptr;
+  static std::vector<std::pair<std::string, cl_kernel>> kernels;
+  for (const auto& kv : kernels) if (kv.first == name) return kv.second;
+  if (!prog) prog = cl_ctx.build_program(kVocTileCl);
+  if (!prog) { NNOPT_ERROR("voc_tile: program build failed"); return nullptr; }
+  cl_int err = CL_SUCCESS;
+  cl_kernel k = clCreateKernel(prog, name, &err);
+  if (err != CL_SUCCESS || !k) { NNOPT_ERROR_FMT("voc_tile: kernel %s (%d)", name, (int)err); return nullptr; }
+  kernels.push_back({name, k});
+  return k;
+}
+
+// One scratch buffer shared by every tiled conv. The queue is in-order, so a
+// slice is consumed before the next one overwrites it. Never larger than
+// voc_tile_bytes() plus one 64-column block.
+static cl_mem voc_scratch(cl_context ctx, size_t bytes) {
+  static cl_mem ws = nullptr;
+  static size_t cap = 0;
+  if (bytes <= cap) return ws;
+  if (ws) { clReleaseMemObject(ws); ws = nullptr; cap = 0; }
+  cl_int err = CL_SUCCESS;
+  ws = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS, bytes, nullptr, &err);
+  if (err != CL_SUCCESS || !ws) { NNOPT_ERROR_FMT("voc_scratch: %zu bytes (%d)", bytes, (int)err); ws = nullptr; return nullptr; }
+  cap = bytes;
+  return ws;
+}
+
+static cl_mem voc_dummy(cl_context ctx) {
+  static cl_mem d = nullptr;
+  cl_int err = CL_SUCCESS;
+  if (!d) d = clCreateBuffer(ctx, CL_MEM_READ_WRITE, 16, nullptr, &err);
+  return d;
+}
+
+// Columns per slice for a matrix of `rows` rows: a multiple of 64 (CLBlast pads
+// to its own tile size anyway), at least 64.
+static int voc_tile_cols(size_t rows, int total) {
+  size_t c = voc_tile_bytes() / (rows * sizeof(nnopt_storage_t));
+  c = std::max<size_t>(64, c / 64 * 64);
+  return (int)std::min<size_t>(c, (size_t)total);
+}
+
+static clblast::StatusCode voc_gemm(cl_command_queue queue, clblast::Transpose ta,
+                                    size_t M, size_t N, size_t Kd,
+                                    cl_mem a, size_t lda,
+                                    cl_mem b, size_t b_off, size_t ldb, bool accumulate,
+                                    cl_mem c, size_t c_off, size_t ldc,
+                                    size_t inflight_bytes, const char* label) {
+  cl_event ev = nullptr;
+  cl_event* prof = KernelProfiler::event_for(label);
+#ifdef NNOPT_USE_FP16
+  typedef cl_half real;
+  const real one = static_cast<real>(nnopt_f32_to_f16(1.0f)), zero = 0;
+#else
+  typedef float real;
+  const real one = 1.0f, zero = 0.0f;
+#endif
+  auto st = clblast::Gemm<real>(clblast::Layout::kRowMajor, ta, clblast::Transpose::kNo,
+                                M, N, Kd, one, a, 0, lda, b, b_off, ldb,
+                                accumulate ? one : zero, c, c_off, ldc, &queue, &ev);
+  if (st == clblast::StatusCode::kSuccess) {
+    if (prof && ev) { clRetainEvent(ev); *prof = ev; }
+    inflight_add(queue, ev, inflight_bytes);
+  }
+  return st;
+}
+
+static cl_mem conv1d_tiled(OpenCLContext& cl_ctx, cl_command_queue queue,
+                           cl_mem in, cl_mem w, cl_mem b,
+                           int C_in, int C_out, int L_in, int L_out,
+                           int K, int stride, int padding, int dilation,
+                           bool has_bias, bool leaky_in, cl_mem residual_add,
+                           const char* label) {
+  cl_context ctx = cl_ctx.context();
+  const size_t rows = (size_t)C_in * K;
+  const int tile = voc_tile_cols(rows, L_out);
+  cl_mem ws = voc_scratch(ctx, rows * tile * sizeof(nnopt_storage_t));
+  cl_kernel kim = voc_tile_kernel(cl_ctx, "voc_im2col_tile");
+  cl_mem dummy = voc_dummy(ctx);
+  if (!ws || !kim || !dummy) return nullptr;
+  cl_mem out = pool_acquire(ctx, (size_t)C_out * L_out * sizeof(nnopt_storage_t));
+  if (!out) { NNOPT_ERROR_FMT("conv1d_tiled(%s): out buffer", label); return nullptr; }
+
+  const int bias_flag = (has_bias && b) ? 1 : 0, resid_flag = residual_add ? 1 : 0;
+  const bool prefill = bias_flag || resid_flag;
+  if (prefill) {
+    cl_kernel kf = voc_tile_kernel(cl_ctx, "voc_fill_bias_resid");
+    if (!kf) { pool_release_or_release(out); return nullptr; }
+    cl_mem ba = bias_flag ? b : dummy, ra = resid_flag ? residual_add : dummy;
+    bool ok = set_arg_checked(kf, 0, sizeof(cl_mem), &out, "out");
+    ok = ok && set_arg_checked(kf, 1, sizeof(cl_mem), &ba, "bias");
+    ok = ok && set_arg_checked(kf, 2, sizeof(cl_mem), &ra, "resid");
+    ok = ok && set_arg_checked(kf, 3, sizeof(int), &C_out, "C_out");
+    ok = ok && set_arg_checked(kf, 4, sizeof(int), &L_out, "L_out");
+    ok = ok && set_arg_checked(kf, 5, sizeof(int), &bias_flag, "has_bias");
+    ok = ok && set_arg_checked(kf, 6, sizeof(int), &resid_flag, "has_resid");
+    const size_t gws[2] = {((size_t)L_out + 3) / 4, (size_t)C_out};
+    cl_int err = ok ? clEnqueueNDRangeKernel(queue, kf, 2, nullptr, gws, nullptr, 0, nullptr,
+                                             KernelProfiler::event_for("conv1d_tiled.fill")) : CL_INVALID_KERNEL_ARGS;
+    if (err != CL_SUCCESS) {
+      NNOPT_ERROR_FMT("conv1d_tiled(%s): fill dispatch (%d)", label, (int)err);
+      pool_release_or_release(out); return nullptr;
+    }
+  }
+  const int leaky_flag = leaky_in ? 1 : 0;
+  for (int col0 = 0; col0 < L_out; col0 += tile) {
+    const int n = std::min(tile, L_out - col0);
+    bool ok = set_arg_checked(kim, 0, sizeof(cl_mem), &in, "in");
+    ok = ok && set_arg_checked(kim, 1, sizeof(cl_mem), &ws, "out");
+    ok = ok && set_arg_checked(kim, 2, sizeof(int), &C_in, "C_in");
+    ok = ok && set_arg_checked(kim, 3, sizeof(int), &L_in, "L_in");
+    ok = ok && set_arg_checked(kim, 4, sizeof(int), &col0, "col0");
+    ok = ok && set_arg_checked(kim, 5, sizeof(int), &n, "n_col");
+    ok = ok && set_arg_checked(kim, 6, sizeof(int), &K, "K");
+    ok = ok && set_arg_checked(kim, 7, sizeof(int), &stride, "stride");
+    ok = ok && set_arg_checked(kim, 8, sizeof(int), &padding, "padding");
+    ok = ok && set_arg_checked(kim, 9, sizeof(int), &dilation, "dilation");
+    ok = ok && set_arg_checked(kim, 10, sizeof(int), &leaky_flag, "leaky_in");
+    const size_t gws[3] = {((size_t)n + 3) / 4, (size_t)K, (size_t)C_in};
+    cl_int err = ok ? clEnqueueNDRangeKernel(queue, kim, 3, nullptr, gws, nullptr, 0, nullptr,
+                                             KernelProfiler::event_for("conv1d_tiled.im2col")) : CL_INVALID_KERNEL_ARGS;
+    if (err != CL_SUCCESS) {
+      NNOPT_ERROR_FMT("conv1d_tiled(%s): im2col dispatch (%d)", label, (int)err);
+      pool_release_or_release(out); return nullptr;
+    }
+    const size_t held = (rows + (size_t)C_out) * n * sizeof(nnopt_storage_t);
+    auto st = voc_gemm(queue, clblast::Transpose::kNo, C_out, n, rows, w, rows, ws, 0, n, prefill,
+                       out, col0, L_out, held, "conv1d_tiled.gemm");
+    if (st != clblast::StatusCode::kSuccess) {
+      NNOPT_ERROR_FMT("conv1d_tiled(%s): Gemm status=%d", label, (int)st);
+      pool_release_or_release(out); return nullptr;
+    }
+  }
+  return out;
+}
+
+// ConvTranspose1d without zero-stuffing: W^T x gives the K samples every input
+// frame adds to the output, then an overlap-add sums them. Same result as the
+// zero-stuff route with 1/stride of the multiplies and no K-times-longer matrix.
+static cl_mem convt1d_tiled(OpenCLContext& cl_ctx, cl_command_queue queue,
+                            cl_mem in, cl_mem w, cl_mem b,
+                            int C_in, int C_out, int L_in, int K, int stride, int padding,
+                            bool has_bias, const char* label, int* out_L_out) {
+  const int L_out = (L_in - 1) * stride - 2 * padding + K;
+  if (L_out <= 0) { NNOPT_ERROR_FMT("convt1d_tiled(%s): L_out=%d", label, L_out); return nullptr; }
+  cl_context ctx = cl_ctx.context();
+  const size_t rows = (size_t)C_out * K;
+  const int span = (K - 1) / stride + 1;              // extra input frames a slice touches
+  const int tile_in = voc_tile_cols(rows, L_in);
+  cl_mem ws = voc_scratch(ctx, rows * (tile_in + span) * sizeof(nnopt_storage_t));
+  cl_kernel ko = voc_tile_kernel(cl_ctx, "voc_overlap_add");
+  cl_mem dummy = voc_dummy(ctx);
+  if (!ws || !ko || !dummy) return nullptr;
+  cl_mem out = pool_acquire(ctx, (size_t)C_out * L_out * sizeof(nnopt_storage_t));
+  if (!out) { NNOPT_ERROR_FMT("convt1d_tiled(%s): out buffer", label); return nullptr; }
+  const int bias_flag = (has_bias && b) ? 1 : 0;
+  cl_mem ba = bias_flag ? b : dummy;
+  const int tile_out = tile_in * stride;
+  for (int t0 = 0; t0 < L_out; t0 += tile_out) {
+    const int n_t = std::min(tile_out, L_out - t0);
+    // Output t reads t_in = (t + padding - k) / stride for 0 <= k < K.
+    const int lo = t0 + padding - (K - 1);
+    const int tin0 = std::max(0, lo > 0 ? (lo + stride - 1) / stride : 0);
+    const int tin1 = std::min(L_in - 1, (t0 + n_t - 1 + padding) / stride);
+    const int n_in = tin1 - tin0 + 1;
+    if (n_in <= 0) { pool_release_or_release(out); return nullptr; }
+    const size_t held = rows * n_in * sizeof(nnopt_storage_t);
+    auto st = voc_gemm(queue, clblast::Transpose::kYes, rows, n_in, C_in, w, rows, in, tin0, L_in,
+                       false, ws, 0, n_in, held, "convt1d_tiled.gemm");
+    if (st != clblast::StatusCode::kSuccess) {
+      NNOPT_ERROR_FMT("convt1d_tiled(%s): Gemm status=%d", label, (int)st);
+      pool_release_or_release(out); return nullptr;
+    }
+    bool ok = set_arg_checked(ko, 0, sizeof(cl_mem), &ws, "y");
+    ok = ok && set_arg_checked(ko, 1, sizeof(cl_mem), &out, "out");
+    ok = ok && set_arg_checked(ko, 2, sizeof(cl_mem), &ba, "bias");
+    ok = ok && set_arg_checked(ko, 3, sizeof(int), &C_out, "C_out");
+    ok = ok && set_arg_checked(ko, 4, sizeof(int), &L_out, "L_out");
+    ok = ok && set_arg_checked(ko, 5, sizeof(int), &L_in, "L_in");
+    ok = ok && set_arg_checked(ko, 6, sizeof(int), &K, "K");
+    ok = ok && set_arg_checked(ko, 7, sizeof(int), &stride, "stride");
+    ok = ok && set_arg_checked(ko, 8, sizeof(int), &padding, "padding");
+    ok = ok && set_arg_checked(ko, 9, sizeof(int), &t0, "t0");
+    ok = ok && set_arg_checked(ko, 10, sizeof(int), &n_t, "n_t");
+    ok = ok && set_arg_checked(ko, 11, sizeof(int), &tin0, "tin0");
+    ok = ok && set_arg_checked(ko, 12, sizeof(int), &n_in, "n_in");
+    ok = ok && set_arg_checked(ko, 13, sizeof(int), &bias_flag, "has_bias");
+    const size_t gws[2] = {(size_t)n_t, (size_t)C_out};
+    cl_int err = ok ? clEnqueueNDRangeKernel(queue, ko, 2, nullptr, gws, nullptr, 0, nullptr,
+                                             KernelProfiler::event_for("convt1d_tiled.overlap_add")) : CL_INVALID_KERNEL_ARGS;
+    if (err != CL_SUCCESS) {
+      NNOPT_ERROR_FMT("convt1d_tiled(%s): overlap-add dispatch (%d)", label, (int)err);
+      pool_release_or_release(out); return nullptr;
+    }
+  }
+  if (out_L_out) *out_L_out = L_out;
+  return out;
+}
+
 static cl_mem conv1d_gemm_impl(OpenCLContext& cl_ctx,
                           cl_command_queue queue,
                           cl_mem in,
@@ -764,6 +1022,12 @@ static cl_mem conv1d_gemm_impl(OpenCLContext& cl_ctx,
   if (s_fused_bias < 0) {
     const char* env = std::getenv("NNOPT_VOC_FUSED_BIAS");
     s_fused_bias = (env && env[0] == '0') ? 0 : 1;
+  }
+  if (voc_tiled_enabled()) {
+    cl_mem y = conv1d_tiled(cl_ctx, queue, in, w, b, C_in, C_out, L_in, L_out,
+                            K, stride, padding, dilation, has_bias, leaky_in, residual_add, label);
+    if (y) return y;
+    NNOPT_ERROR_FMT("conv1d_gemm(%s): tiled path failed, using the full-length matrix", label);
   }
   if (s_fused_bias && has_bias && b && C_in >= C_out) {
     cl_mem y = conv1d_gemm_fused_bias_path(cl_ctx, queue, in, w, b,
@@ -1398,6 +1662,12 @@ static cl_mem convt1d(OpenCLContext& cl_ctx,
     const char* env = std::getenv("NNOPT_CONVT_NAIVE");
     s_use_gemm = (env && env[0] == '1') ? 0 : 1;
   }
+  if (s_use_gemm && dilation == 1 && voc_tiled_enabled()) {
+    cl_mem r = convt1d_tiled(cl_ctx, queue, in, w, b, C_in, C_out, L_in, K, stride, padding,
+                             has_bias, label, out_L_out);
+    if (r) return r;
+    NNOPT_ERROR_FMT("convt1d(%s): tiled path failed, using zero-stuff", label);
+  }
   if (s_use_gemm && dilation == 1) {
     int Lo = 0;
     cl_mem r = convt1d_gemm(cl_ctx, queue, in, w, b, C_in, C_out, L_in, K,
@@ -1667,7 +1937,7 @@ struct VocRecording {
 };
 static VocRecording g_voc_rec;
 
-extern "C" int op_Vocoder(OpenCLContext& cl_ctx,
+static int vocoder_window(OpenCLContext& cl_ctx,
                            Weights& weights,
                            cl_command_queue queue,
                            cl_mem mel_in,
@@ -2187,4 +2457,67 @@ extern "C" int op_Vocoder(OpenCLContext& cl_ctx,
   // Intentionally do NOT clReleaseProgram() for cached programs.
   // They live for process lifetime and avoid repeated recompilation on device.
   return 0;
+}
+
+// Long clips go through the vocoder in overlapping windows, so its buffers stop
+// growing with the length of the text. One output sample depends on at most 15
+// input frames on each side (worked out from the kernel sizes, dilations and
+// strides above), so with kMargin frames of real context the kept samples are
+// computed from exactly the same inputs as in one pass.
+extern "C" int op_Vocoder(OpenCLContext& cl_ctx,
+                           Weights& weights,
+                           cl_command_queue queue,
+                           cl_mem mel_in,
+                           int B,
+                           int C_mel,
+                           int T_mel,
+                           std::vector<int16_t>& out_pcm) {
+  constexpr int kMargin = 16;
+  static const int kMaxFrames = [] {
+    const char* e = std::getenv("NNOPT_VOC_WINDOW");     // frames; 0 = one pass
+    const int v = e ? std::atoi(e) : 576;
+    return v <= 0 ? 0 : std::max(v, 4 * kMargin);
+  }();
+  int W = T_mel, n_win = 1;
+  if (kMaxFrames > 0 && T_mel > kMaxFrames && B == 1 && queue && mel_in && voc_tiled_enabled()) {
+    const int useful = kMaxFrames - 2 * kMargin;
+    n_win = (T_mel - 2 * kMargin + useful - 1) / useful;
+    W = (T_mel - 2 * kMargin + n_win - 1) / n_win + 2 * kMargin;
+  }
+  static int s_last_w = 0;
+  if (W != s_last_w) { pool_trim(); s_last_w = W; }
+
+  if (n_win == 1) {
+    const int rc = vocoder_window(cl_ctx, weights, queue, mel_in, B, C_mel, T_mel, out_pcm);
+    inflight_drain(0);
+    return rc;
+  }
+
+  cl_int err = CL_SUCCESS;
+  const size_t es = sizeof(nnopt_storage_t);
+  cl_mem win = clCreateBuffer(cl_ctx.context(), CL_MEM_READ_WRITE, (size_t)C_mel * W * es, nullptr, &err);
+  if (err != CL_SUCCESS || !win) { NNOPT_ERROR_FMT("op_Vocoder: window buffer (%d)", (int)err); return -70; }
+  out_pcm.clear();
+  int done = 0;      // frames already written to out_pcm
+  int rc = 0;
+  for (int i = 0; i < n_win && rc == 0; ++i) {
+    const int start = std::min(i * (W - 2 * kMargin), T_mel - W);
+    const size_t src_o[3] = {(size_t)start * es, 0, 0}, dst_o[3] = {0, 0, 0};
+    const size_t region[3] = {(size_t)W * es, (size_t)C_mel, 1};
+    err = clEnqueueCopyBufferRect(queue, mel_in, win, src_o, dst_o, region,
+                                  (size_t)T_mel * es, 0, (size_t)W * es, 0, 0, nullptr, nullptr);
+    if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("op_Vocoder: window copy (%d)", (int)err); rc = -71; break; }
+    std::vector<int16_t> pcm;
+    rc = vocoder_window(cl_ctx, weights, queue, win, B, C_mel, W, pcm);
+    inflight_drain(0);
+    if (rc != 0) break;
+    const int hop = (int)(pcm.size() / (size_t)W);
+    const int end = (i + 1 == n_win) ? T_mel : start + W - kMargin;
+    out_pcm.reserve((size_t)T_mel * hop);
+    out_pcm.insert(out_pcm.end(), pcm.begin() + (size_t)(done - start) * hop,
+                   pcm.begin() + (size_t)(end - start) * hop);
+    done = end;
+  }
+  clReleaseMemObject(win);
+  return rc;
 }
