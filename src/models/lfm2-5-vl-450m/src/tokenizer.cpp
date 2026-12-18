@@ -531,7 +531,10 @@ std::vector<int32_t> Tokenizer::encode_with_image(
     // Number of <image> tokens per the reference processor:
     //   per_tile = tile_tokens (= 256 for tile_size=512, patch=16, downsample=2)
     //   thumbnail = (h/2)*(w/2) where (h,w) is the thumbnail patch grid
-    const int n_tiles = grid_h * grid_w;
+    // A photo that is not split (grid 1x1) has no full tiles, only the one
+    // resized picture, whose patch grid is passed as the thumbnail size.
+    const bool split = grid_h * grid_w > 1;
+    const int n_tiles = split ? grid_h * grid_w : 0;
     int n_image_tokens = n_tiles * tile_tokens;
     if (use_thumbnail && thumbnail_spatial_h > 0 && thumbnail_spatial_w > 0) {
         n_image_tokens += (thumbnail_spatial_h / 2) * (thumbnail_spatial_w / 2);
