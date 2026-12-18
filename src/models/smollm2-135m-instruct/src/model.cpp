@@ -3,6 +3,7 @@
 
 #include "model.h"
 #include "sampler.h"
+#include "mali.h"
 #include "team_gemv.h"
 #include "debug_utils.h"
 #include "utils.h"
@@ -86,6 +87,12 @@ bool Model::ensure_argmax_program(cl_command_queue queue) {
     return true;
 }
 
+// Mali starts nothing before a flush, so a decode step used to be built completely
+// on the CPU while the GPU sat idle. Hand the work over in pieces.
+static void flush_mali(cl_command_queue queue, cl_device_id dev) {
+    if (nnopt_is_mali(dev)) clFlush(queue);
+}
+
 int32_t Model::forward_decode_greedy(int32_t token_id, int start_pos) {
     cl_command_queue queue = cl_ctx_.queue();
     cl_context ctx = cl_ctx_.context();
@@ -161,6 +168,7 @@ int32_t Model::forward_decode_greedy(int32_t token_id, int start_pos) {
             if (!mlp_[i]->forward_decode_into_residual(queue, normed2, hidden_for_layers)) {
                 if (hidden_for_layers != decode_hidden_buf_) clReleaseMemObject(hidden_for_layers); return -1;
             }
+            if (i % 2 == 1) flush_mali(queue, cl_ctx_.device());
         }
     }
 
@@ -528,6 +536,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         clReleaseMemObject(mlp_out);
         if (!hidden3) { clReleaseProgram(utils_program); return {}; }
         hidden = hidden3;
+        flush_mali(queue, cl_ctx_.device());
     }
 
     // final norm
@@ -687,6 +696,7 @@ std::vector<float> Model::forward_decode(int32_t token_id, int start_pos, bool w
             if (!x1 || !self_attn_[i]->forward_decode_into_residual(queue, x1, start_pos, hid)) return {};
             cl_mem x2 = mlp_[i]->fuses_input_norm() ? hid : post_attention_layernorm_[i]->forward_decode(queue, hid);
             if (!x2 || !mlp_[i]->forward_decode_into_residual(queue, x2, hid)) return {};
+            if (i % 4 == 3) flush_mali(queue, cl_ctx_.device());
         }
         if (!want_logits) return std::vector<float>(1, 0.0f);
         // Final RMSNorm as its own 1-WG launch: fused into lm_head, each of its
@@ -752,6 +762,7 @@ std::vector<float> Model::forward_decode(int32_t token_id, int start_pos, bool w
             return {};
         }
         // normed2 is non-owned — do NOT release.
+        if (i % 2 == 1) flush_mali(queue, cl_ctx_.device());
     }
 
     if (!want_logits) {   // prompt token: only the KV-cache writes matter
