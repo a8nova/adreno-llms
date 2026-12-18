@@ -1,5 +1,6 @@
 // Reference: model_info/transformers_src/modeling_qwen2.py:1-260 Qwen2Model/Qwen2ForCausalLM forward
 
+#include <cstring>
 #include "model.h"
 
 #include "layers/attention.h"
@@ -237,11 +238,32 @@ Model::~Model() {
     if (final_norm_) delete final_norm_;
 }
 
+static bool is_adreno(cl_command_queue queue) {
+    cl_device_id dev = nullptr;
+    char vendor[128] = {0};
+    clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr);
+    if (dev) clGetDeviceInfo(dev, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr);
+    return std::strstr(vendor, "QUALCOMM") || std::strstr(vendor, "Qualcomm");
+}
+
 // Submit queued work every few layers so the GPU starts while the host is still
 // queueing the rest; without it Mali waits for the readback at the end.
-static constexpr int kFlushEveryLayers = 6;
-static inline void flush_every(cl_command_queue queue, int layer) {
-    if ((layer + 1) % kFlushEveryLayers == 0) clFlush(queue);
+// A prompt also waits for the group before the last one: CLBlast's matrix multiply copies each weight
+// into a temporary that lives until the command has run, so queueing all layers at once held a second
+// copy of the model. One group is always queued ahead, so the GPU does not idle.
+static inline void flush_every(cl_command_queue queue, int layer, int seq_len) {
+    static const bool bounded = !is_adreno(queue);   // there the wait only adds 0.1 s per message
+    if (seq_len <= 1 || !bounded) {
+        if ((layer + 1) % 6 == 0) clFlush(queue);
+        return;
+    }
+    static cl_event previous = nullptr;
+    if ((layer + 1) % 3 != 0) return;
+    cl_event mark = nullptr;
+    if (clEnqueueMarkerWithWaitList(queue, 0, nullptr, &mark) != CL_SUCCESS) mark = nullptr;
+    clFlush(queue);
+    if (previous) { clWaitForEvents(1, &previous); clReleaseEvent(previous); }
+    previous = mark;
 }
 
 bool Model::write_counter_(cl_command_queue queue, int start_pos, int seq_k) {
@@ -338,7 +360,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
         }
         clReleaseMemObject(mlp_out);
         NNOPT_LAYER_CHECK_FMT("resid_mlp_%d", i, queue, hidden, (size_t)seq_len * MODEL_CONFIG::HIDDEN_SIZE);
-        flush_every(queue, i);
+        flush_every(queue, i, seq_len);
     }
 
     cl_mem norm_f = final_norm_->forward(queue, hidden, seq_len);
@@ -809,7 +831,7 @@ bool Model::forward_chained_enqueue(int start_pos) {
             }
         }
         clReleaseMemObject(mlp_out);
-        flush_every(queue, i);
+        flush_every(queue, i, seq_len);
     }
 
     // 4) Final norm.
