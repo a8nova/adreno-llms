@@ -53,8 +53,16 @@ public:
     //                  <|im_start|>assistant\n      (generation prompt)
     // Content goes through the SAME ByteLevel path encode_with_image uses --
     // the public encode() is the simple greedy tokenizer and diverges from HF.
+    // image_msg >= 0: image_block (from encode_image_block) opens that message.
     std::vector<int32_t> encode_chat(const std::vector<ChatMsg>& msgs,
-                                     bool add_generation_prompt) const;
+                                     bool add_generation_prompt,
+                                     int image_msg = -1,
+                                     const std::vector<int32_t>& image_block = {}) const;
+
+    // The <image> placeholders and marker tokens for one photo (arguments as above).
+    std::vector<int32_t> encode_image_block(int grid_h, int grid_w,
+                                            int thumbnail_spatial_h, int thumbnail_spatial_w,
+                                            int tile_tokens, bool use_thumbnail) const;
 
     std::vector<int32_t> encode_with_image(
         const std::string& prompt,

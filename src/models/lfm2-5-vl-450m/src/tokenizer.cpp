@@ -484,7 +484,9 @@ static std::vector<int32_t> bytelevel_greedy_encode(
 }
 
 std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMsg>& msgs,
-                                            bool add_generation_prompt) const {
+                                            bool add_generation_prompt,
+                                            int image_msg,
+                                            const std::vector<int32_t>& image_block) const {
     const int32_t bos      = token_to_id("<|startoftext|>");
     const int32_t im_start = token_to_id("<|im_start|>");
     const int32_t im_end   = token_to_id("<|im_end|>");
@@ -496,10 +498,12 @@ std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMsg>& msgs,
     auto role_name = [](char r) -> const char* {
         return (r == 'S') ? "system" : ((r == 'A') ? "assistant" : "user");
     };
-    for (const auto& m : msgs) {
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const ChatMsg& m = msgs[i];
         if (im_start >= 0) out.push_back(im_start);
         append(bytelevel_greedy_encode(role_name(m.role), token_to_id_));
         append(nl);
+        if ((int)i == image_msg) append(image_block);
         append(bytelevel_greedy_encode(m.content, token_to_id_));
         if (im_end >= 0) out.push_back(im_end);
         append(nl);
@@ -512,21 +516,10 @@ std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMsg>& msgs,
     return out;
 }
 
-std::vector<int32_t> Tokenizer::encode_with_image(
-    const std::string& prompt,
+std::vector<int32_t> Tokenizer::encode_image_block(
     int grid_h, int grid_w,
     int thumbnail_spatial_h, int thumbnail_spatial_w,
-    int tile_tokens,
-    bool use_thumbnail,
-    bool add_generation_prompt) const {
-    // Resolve special-token ids by name. These IDs are stable for the
-    // LFM2-VL tokenizer (see model_info/tokenizer_config.json + vocab dump):
-    //   <|startoftext|>=1, <|im_start|>=6, <|im_end|>=7, <image>=396
-    // We still look them up by string so a future tokenizer revision that
-    // shifts the IDs doesn't silently miscompare.
-    const int32_t bos       = token_to_id("<|startoftext|>");
-    const int32_t im_start  = token_to_id("<|im_start|>");
-    const int32_t im_end    = token_to_id("<|im_end|>");
+    int tile_tokens, bool use_thumbnail) const {
     const int32_t img_token = token_to_id("<image>");
 
     // Number of <image> tokens per the reference processor:
@@ -536,35 +529,18 @@ std::vector<int32_t> Tokenizer::encode_with_image(
     // resized picture, whose patch grid is passed as the thumbnail size.
     const bool split = grid_h * grid_w > 1;
     const int n_tiles = split ? grid_h * grid_w : 0;
-    int n_image_tokens = n_tiles * tile_tokens;
-    if (use_thumbnail && thumbnail_spatial_h > 0 && thumbnail_spatial_w > 0) {
-        n_image_tokens += (thumbnail_spatial_h / 2) * (thumbnail_spatial_w / 2);
-    }
+    const int n_thumb = (use_thumbnail && thumbnail_spatial_h > 0 && thumbnail_spatial_w > 0)
+                            ? (thumbnail_spatial_h / 2) * (thumbnail_spatial_w / 2) : 0;
 
-    // Tokenize sub-strings via the ByteLevel-aware path so " this" → "Ġthis"
-    // (id 1033), "\n" → "Ċ" (id 708), etc.
-    const std::vector<int32_t> user_ids      = bytelevel_greedy_encode("user", token_to_id_);
-    const std::vector<int32_t> newline_ids   = bytelevel_greedy_encode("\n", token_to_id_);
-    const std::vector<int32_t> text_ids      = bytelevel_greedy_encode(prompt, token_to_id_);
-    const std::vector<int32_t> assistant_ids = bytelevel_greedy_encode("assistant", token_to_id_);
-
-    std::vector<int32_t> out;
-    out.reserve(8 + user_ids.size() + newline_ids.size() * 3
-                + n_image_tokens + n_tiles + 3 + text_ids.size() + assistant_ids.size());
-
-    // <|startoftext|><|im_start|>user\n
-    out.push_back(bos);
-    out.push_back(im_start);
-    out.insert(out.end(), user_ids.begin(), user_ids.end());
-    out.insert(out.end(), newline_ids.begin(), newline_ids.end());
-
-    // Image block, laid out as Lfm2VlProcessor.expand_text_with_placeholders does
-    // with use_image_special_tokens=true (the released processor setting):
+    // Laid out as Lfm2VlProcessor.expand_text_with_placeholders does with
+    // use_image_special_tokens=true (the released processor setting):
     //   <|image_start|>
     //     split photo: for each tile <|img_row_R_col_C|> <image>*tile_tokens,
     //                  then <|img_thumbnail|> <image>*n_thumb
     //     one picture: <image>*n_thumb
     //   <|image_end|>
+    std::vector<int32_t> out;
+    out.reserve((size_t)n_tiles * (tile_tokens + 1) + n_thumb + 3);
     auto push_special = [&](const std::string& name) {
         if (!MODEL_CONFIG::USE_IMAGE_SPECIAL_TOKENS) return;
         const int32_t id = token_to_id(name);
@@ -576,24 +552,22 @@ std::vector<int32_t> Tokenizer::encode_with_image(
                      "_col_" + std::to_string(t % grid_w + 1) + "|>");
         out.insert(out.end(), (size_t)tile_tokens, img_token);
     }
-    const int n_thumb = n_image_tokens - n_tiles * tile_tokens;
     if (n_thumb > 0) {
         if (split) push_special("<|img_thumbnail|>");
         out.insert(out.end(), (size_t)n_thumb, img_token);
     }
     push_special("<|image_end|>");
-
-    // {prompt}<|im_end|>\n
-    out.insert(out.end(), text_ids.begin(), text_ids.end());
-    out.push_back(im_end);
-    out.insert(out.end(), newline_ids.begin(), newline_ids.end());
-
-    // <|im_start|>assistant\n
-    if (add_generation_prompt) {
-        out.push_back(im_start);
-        out.insert(out.end(), assistant_ids.begin(), assistant_ids.end());
-        out.insert(out.end(), newline_ids.begin(), newline_ids.end());
-    }
-
     return out;
+}
+
+std::vector<int32_t> Tokenizer::encode_with_image(
+    const std::string& prompt,
+    int grid_h, int grid_w,
+    int thumbnail_spatial_h, int thumbnail_spatial_w,
+    int tile_tokens,
+    bool use_thumbnail,
+    bool add_generation_prompt) const {
+    return encode_chat({{'U', prompt}}, add_generation_prompt, /*image_msg=*/0,
+                       encode_image_block(grid_h, grid_w, thumbnail_spatial_h, thumbnail_spatial_w,
+                                          tile_tokens, use_thumbnail));
 }

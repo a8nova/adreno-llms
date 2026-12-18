@@ -121,6 +121,17 @@ static bool forward_failed(const std::vector<float>& logits) {
     return true;
 }
 
+// Body of a length-prefixed host command: n bytes, then the rest of that line.
+static bool read_blob(std::istream& in, long n, std::string& out) {
+    if (n < 0 || n > (1L << 22)) return false;
+    out.assign((size_t)n, '\0');
+    if (n > 0) in.read(&out[0], n);
+    if (in.gcount() != n && n > 0) return false;
+    std::string rest;
+    std::getline(in, rest);
+    return true;
+}
+
 int main(int argc, char** argv) {
     // (No version banner — debug_utils does not define one, and emitting an
     // undefined macro here was breaking every fresh-port build.)
@@ -348,14 +359,24 @@ int main(int argc, char** argv) {
     // tokens to STDOUT, stop at eos. Per-turn perf + a `✓ turn` marker go to
     // STDERR (the app reads stdout for the caption, stderr for perf). The caller
     // closes stdin after one turn, so getline() returns EOF and we exit cleanly.
-    // NOTE: each turn re-prefills at start_pos=0 (no multi-turn KV reuse) — the
-    // app does exactly one image+prompt per process, which this serves directly.
+    // Each turn prefills at start_pos=0 (no KV reuse between turns).
+    //
+    // Conversation commands (the host app's conversation protocol 2, as in
+    // bonsai-27b). They start at the first /newchat; a host that never sends it
+    // gets exactly the behaviour above.
+    //   /newchat                    forget the conversation and its photo
+    //   /system <n>\n<n bytes>\n    system prompt of this conversation
+    //   /hist U|A <n>\n<n bytes>\n  replay an earlier turn
+    //   /params <maxTokens> [x]     reply length
+    //   /reset                      a new turn begins; the conversation and its photo stay
+    // Every turn is answered from the whole conversation. The photo is encoded
+    // once and its features are kept, so a follow-up only repeats the prefill.
     if (interactive_mode) {
         if (!tokenizer_ok) {
             NNOPT_ERROR("--interactive needs weights/tokenizer_vocab.bin");
             return 1;
         }
-        const int  MAX_DECODE_PER_TURN = (max_new_tokens > 0 ? max_new_tokens : 128);
+        int MAX_DECODE_PER_TURN = (max_new_tokens > 0 ? max_new_tokens : 128);
         const bool greedy = (sampler_config.temperature <= 0.0f);
         // ChatML assistant turns terminate with <|im_end|> (id 7), NOT the tokenizer's
         // eos_id (2). Without stopping on it the decode runs to max-tokens and pads the
@@ -364,6 +385,10 @@ int main(int argc, char** argv) {
 
         bool image_loaded = false;
         int  turn = 0;
+        bool session = false;                      // a /newchat was seen
+        std::vector<Tokenizer::ChatMsg> talk;      // session: the turns so far
+        int  photo_msg = -1;                       // session: the turn that showed the photo
+        std::string session_system;
 
         std::fprintf(stderr,
                      "ready. commands:\n"
@@ -396,16 +421,59 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 image_loaded = true;
+                photo_msg = -1;   // session: shown in the next turn
                 std::fprintf(stderr, "loaded %s (%dx%d)\n", path.c_str(), img.W, img.H);
                 std::fflush(stderr);
                 continue;
             }
+            if (line == "/newchat") {
+                session = true; image_loaded = false; photo_msg = -1;
+                talk.clear(); session_system.clear();
+                std::fprintf(stderr, "new conversation\n");
+                continue;
+            }
+            if (session && line.rfind("/system ", 0) == 0) {
+                if (!read_blob(std::cin, std::atol(line.c_str() + 8), session_system)) break;
+                continue;
+            }
+            if (session && line.rfind("/hist ", 0) == 0) {
+                char role = 'U'; long n = -1; std::string text;
+                if (std::sscanf(line.c_str() + 6, " %c %ld", &role, &n) != 2 ||
+                    !read_blob(std::cin, n, text)) break;
+                talk.push_back({role == 'A' ? 'A' : 'U', text});
+                continue;
+            }
+            if (session && line.rfind("/params ", 0) == 0) {
+                const int n = std::atoi(line.c_str() + 8);
+                if (n > 0) { MAX_DECODE_PER_TURN = n; model.decode_reserve = n + 1; }
+                continue;
+            }
+            if (session && line == "/reset") continue;
             if (line == "/reset") { image_loaded = false; std::fprintf(stderr, "reset\n"); continue; }
             if (line == "/quit" || line == "/exit") break;
 
             // Build this turn's input ids (same machinery as the batch --image path).
             std::vector<int32_t> prompt_ids;
-            if (image_loaded) {
+            if (session) {
+                std::vector<Tokenizer::ChatMsg> msgs;
+                // As before sessions, the system prompt is for text chats only: the
+                // photo turn is the prompt the official model was checked against.
+                const bool sys = !session_system.empty() && !image_loaded;
+                if (sys) msgs.push_back({'S', session_system});
+                msgs.insert(msgs.end(), talk.begin(), talk.end());
+                msgs.push_back({'U', line});
+                std::vector<int32_t> block;
+                if (image_loaded) {
+                    if (photo_msg < 0) photo_msg = (int)talk.size();
+                    const int side = MODEL_CONFIG::TILE_SIZE / MODEL_CONFIG::ENCODER_PATCH_SIZE
+                                     / MODEL_CONFIG::DOWNSAMPLE_FACTOR;
+                    block = tok.encode_image_block(model.image_grid_h(), model.image_grid_w(),
+                                                   model.image_thumbnail_h(), model.image_thumbnail_w(),
+                                                   side * side, /*use_thumbnail=*/true);
+                }
+                prompt_ids = tok.encode_chat(msgs, /*add_generation_prompt=*/true,
+                                             image_loaded ? photo_msg : -1, block);
+            } else if (image_loaded) {
                 const int grid_h = model.image_grid_h();
                 const int grid_w = model.image_grid_w();
                 const int thumb_h = model.image_thumbnail_h();
@@ -455,6 +523,14 @@ int main(int argc, char** argv) {
             const auto t_decode_1 = std::chrono::steady_clock::now();
             std::cout << std::endl;
             turn++;
+            if (session) {
+                if (!generated.empty()) {
+                    talk.push_back({'U', line});
+                    talk.push_back({'A', tok.decode(generated)});
+                } else if (photo_msg == (int)talk.size()) {
+                    photo_msg = -1;   // the turn left nothing behind: the next one shows the photo
+                }
+            }
 
             const double prefill_s = std::chrono::duration<double>(t_first    - t_prefill_0).count();
             const double decode_s  = std::chrono::duration<double>(t_decode_1 - t_first).count();
