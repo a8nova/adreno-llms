@@ -23,7 +23,8 @@ bool DeviceModel::mali_init(const std::string& kdir) {
                     std::max({m_.hidden, m_.ffn, m_.heads * m_.head_dim}), mali_mb_)) return false;
     mali_.set_check(false);   // mali_check() below covers every shape, against the CPU
     if (kprof_.on) mali_.on_launch = [this](cl_kernel k) { return kprof_.next(k); };
-    cl_program p = ocl_.build_program_from_file(kdir + "/mali.cl", "");
+    const std::string opts = "-DGR=" + std::to_string(m_.heads / m_.kv_heads);
+    cl_program p = ocl_.build_program_from_file(kdir + "/mali.cl", opts);
     if (!p) return false;
     bool ok = true;
     auto K = [&](const char* n) {
@@ -65,14 +66,17 @@ void DeviceModel::mali_grow_kv(int need) {
     if (need <= kv_rows_) return;
     int rows = kv_rows_ ? kv_rows_ : std::min(512, CTX_CAP);
     while (rows < need) rows *= 2;
-    rows = std::min(rows, CTX_CAP);
-    const size_t row = (size_t)m_.kv_heads * m_.head_dim * 2;
+    rows = (std::min(rows, CTX_CAP) + 15) & ~15;   // K is stored in blocks of 16 rows
+    // [kv head][row][D], fp16: each head's rows are contiguous, which is how the attention reads them.
+    const size_t row = (size_t)m_.head_dim * 2, KH = m_.kv_heads;
     cl_command_queue q = ocl_.queue();
     for (auto* cache : {&kcache_, &vcache_})
         for (int L = 0; L < m_.layers; ++L) {
-            cl_mem nb = scratch(rows * row, "kv grow");
+            cl_mem nb = scratch(rows * row * KH, "kv grow");
             if ((*cache)[L]) {
-                CLCHECK(clEnqueueCopyBuffer(q, (*cache)[L], nb, 0, 0, kv_rows_ * row, 0, nullptr, nullptr), "kv copy");
+                for (size_t h = 0; h < KH; ++h)   // (the app's OpenCL loader has no clEnqueueCopyBufferRect)
+                    CLCHECK(clEnqueueCopyBuffer(q, (*cache)[L], nb, h * kv_rows_ * row, h * rows * row,
+                                                kv_rows_ * row, 0, nullptr, nullptr), "kv copy");
                 clFinish(q);
                 clReleaseMemObject((*cache)[L]);
             }
@@ -126,12 +130,12 @@ void DeviceModel::mali_forward(const int* tokens, int M, int pos0, bool want_log
         LayerW& w = lw_[L];
         rms(add, L > 0 ? one : zero, w.attn_norm, "m.rms1");
         gemv(w.wqkv, mqkv_, (NH + 2 * KH) * D, H, "m.qkv");
-        set_args(km_qk_, "m.qk", mqkv_, w.q_norm, w.k_norm, cos_, sin_, kcache_[L], vcache_[L], NH, KH, eps, pos0);
+        set_args(km_qk_, "m.qk", mqkv_, w.q_norm, w.k_norm, cos_, sin_, kcache_[L], vcache_[L], NH, KH, eps, pos0, kv_rows_);
         run(km_qk_, (size_t)M * (NH + KH) * 32, 32, "m.qk");
-        set_args(km_scores_, "m.scores", mqkv_, kcache_[L], mscores_, NH, KH, pos0, smax, scale);
-        run(km_scores_, (size_t)M * NH * 64, 64, "m.scores");
-        set_args(km_out_, "m.out", mscores_, vcache_[L], mn_, NH, KH, pos0, smax);
-        run(km_out_, (size_t)M * NH * 32, 32, "m.out");
+        set_args(km_scores_, "m.scores", mqkv_, kcache_[L], mscores_, NH, KH, pos0, smax, scale, kv_rows_);
+        run(km_scores_, (size_t)M * KH * 128, 128, "m.scores");
+        set_args(km_out_, "m.out", mscores_, vcache_[L], mn_, NH, KH, pos0, smax, kv_rows_);
+        run(km_out_, (size_t)M * KH * 128, 128, "m.out");
         gemv(w.wo, mh_, H, NH * D, "m.wo");
         rms(mh_, one, w.ffn_norm, "m.rms2");
         gemv(w.wgu, mgu_, 2 * FF, H, "m.gu");
