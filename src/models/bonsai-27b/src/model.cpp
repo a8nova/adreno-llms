@@ -168,7 +168,8 @@ int DeviceModel::forward_embed(const float* emb, int pos, bool want_logits) {
 #ifdef BONSAI_FP16_STORAGE
     std::vector<uint16_t> h(H);
     for (int i = 0; i < H; ++i) h[i] = float_to_half(emb[i]);
-    CLCHECK(clEnqueueWriteBuffer(ocl_.queue(), x_, CL_FALSE, 0, (size_t)H * ES, h.data(),
+    // Blocking: h is freed when this function returns, and image tokens return without a readback.
+    CLCHECK(clEnqueueWriteBuffer(ocl_.queue(), x_, CL_TRUE, 0, (size_t)H * ES, h.data(),
                                  0, nullptr, nullptr), "vis emb upload");
 #else
     CLCHECK(clEnqueueWriteBuffer(ocl_.queue(), x_, CL_FALSE, 0, (size_t)H * ES, emb,
