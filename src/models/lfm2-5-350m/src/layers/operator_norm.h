@@ -24,8 +24,4 @@ private:
 
   cl_program program_ = nullptr;
   cl_kernel kernel_ = nullptr;
-
-  // Persistent output — borrowed handle on return.
-  cl_mem buf_out_ = nullptr;
-  int    buf_seq_capacity_ = 0;
 };

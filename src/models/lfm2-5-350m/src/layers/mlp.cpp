@@ -7,6 +7,7 @@
 #include "kernel_profiler.h"
 #include "model_config.h"
 #include "opencl_context.h"
+#include "shared_scratch.h"
 #include "utils.h"
 #include "weights.h"
 
@@ -31,33 +32,25 @@ Mlp::Mlp(OpenCLContext& cl_ctx, Weights& weights, const std::string& prefix, int
 Mlp::~Mlp() {
   if (silu_mul_kernel_) clReleaseKernel(silu_mul_kernel_);
   if (program_) clReleaseProgram(program_);
-  if (buf_gate_) clReleaseMemObject(buf_gate_);
-  if (buf_up_)   clReleaseMemObject(buf_up_);
-  if (buf_out_)  clReleaseMemObject(buf_out_);
 }
 
 bool Mlp::ensure_buffers_(int seq_len) {
-  if (seq_len <= buf_seq_capacity_ && buf_out_) return true;
   if (intermediate_size_ <= 0) {
     const auto w1_shape = weights_.get_shape(prefix_ + ".w1.weight");
     if (w1_shape.size() != 2) return false;
     intermediate_size_ = w1_shape[0];
   }
-  if (buf_gate_) { clReleaseMemObject(buf_gate_); buf_gate_ = nullptr; }
-  if (buf_up_)   { clReleaseMemObject(buf_up_);   buf_up_   = nullptr; }
-  if (buf_out_)  { clReleaseMemObject(buf_out_);  buf_out_  = nullptr; }
   cl_context ctx = cl_ctx_.context();
   cl_int err = CL_SUCCESS;
-  const size_t s = (size_t)seq_len;
+  const size_t s = SharedScratch::rows(seq_len);
   const size_t I_bytes = s * (size_t)intermediate_size_ * sizeof(nnopt_storage_t);
   const size_t H_bytes = s * (size_t)MODEL_CONFIG::HIDDEN_SIZE * sizeof(nnopt_storage_t);
-  buf_gate_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE, I_bytes, nullptr, &err);
-  if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("Mlp[%d]: alloc gate: %d", layer_idx_, err); return false; }
-  buf_up_   = clCreateBuffer(ctx, CL_MEM_READ_WRITE, I_bytes, nullptr, &err);
-  if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("Mlp[%d]: alloc up: %d",   layer_idx_, err); return false; }
-  buf_out_  = clCreateBuffer(ctx, CL_MEM_READ_WRITE, H_bytes, nullptr, &err);
-  if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("Mlp[%d]: alloc out: %d",  layer_idx_, err); return false; }
-  buf_seq_capacity_ = seq_len;
+  buf_gate_ = SharedScratch::get(ctx, "mlp.gate", I_bytes, &err);
+  if (!buf_gate_) { NNOPT_ERROR_FMT("Mlp[%d]: alloc gate: %d", layer_idx_, err); return false; }
+  buf_up_   = SharedScratch::get(ctx, "mlp.up", I_bytes, &err);
+  if (!buf_up_)   { NNOPT_ERROR_FMT("Mlp[%d]: alloc up: %d",   layer_idx_, err); return false; }
+  buf_out_  = SharedScratch::get(ctx, "mlp.out", H_bytes, &err);
+  if (!buf_out_)  { NNOPT_ERROR_FMT("Mlp[%d]: alloc out: %d",  layer_idx_, err); return false; }
   return true;
 }
 
@@ -81,7 +74,7 @@ bool Mlp::initialize() {
   if (!program_) return false;
 
   cl_int err = CL_SUCCESS;
-  silu_mul_kernel_ = clCreateKernel(program_, "silu_mul", &err);
+  silu_mul_kernel_ = cl_ctx_.shared_kernel(program_, "silu_mul", &err);
   if (err != CL_SUCCESS || !silu_mul_kernel_) {
     NNOPT_ERROR_FMT("Mlp[%d]: clCreateKernel(silu_mul) failed: %d", layer_idx_, (int)err);
     return false;

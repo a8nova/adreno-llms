@@ -50,10 +50,9 @@ private:
   int hidden_size_ = 0;
   int l_cache_ = 0;
 
-  // Persistent activation buffers — lazy-allocated on first forward() call,
-  // grown if a longer seq_len is requested, released by destructor. Replaces
-  // 10 clCreateBuffer + 10 clReleaseMemObject per call.
-  // The forward() output `buf_out_` is BORROWED by the caller (must NOT release).
+  // Activation buffers borrowed from SharedScratch (one set for all layers), re-fetched by
+  // ensure_buffers_() on every forward(). The forward() output `buf_out_` is BORROWED by the
+  // caller (must NOT release).
   cl_mem buf_in_proj_     = nullptr;  // [seq, 3H]
   cl_mem buf_in_proj_T_   = nullptr;  // [3H, seq]
   cl_mem buf_B_           = nullptr;  // [H, seq]
@@ -65,6 +64,5 @@ private:
   cl_mem buf_y_T_         = nullptr;  // [H, seq]
   cl_mem buf_y_seq_       = nullptr;  // [seq, H]
   cl_mem buf_out_         = nullptr;  // [seq, H]  ← borrowed return
-  int    buf_seq_capacity_ = 0;
   bool   ensure_buffers_(int seq_len);
 };

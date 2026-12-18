@@ -5,6 +5,7 @@
 #include "kernel_profiler.h"
 #include "model_config.h"
 #include "opencl_context.h"
+#include "shared_scratch.h"
 #include "utils.h"
 #include "weights.h"
 
@@ -28,64 +29,30 @@ Convolution::~Convolution() {
 
   if (conv_state_) clReleaseMemObject(conv_state_);
 
-  if (buf_in_proj_)    clReleaseMemObject(buf_in_proj_);
-  if (buf_in_proj_T_)  clReleaseMemObject(buf_in_proj_T_);
-  if (buf_B_)          clReleaseMemObject(buf_B_);
-  if (buf_C_)          clReleaseMemObject(buf_C_);
-  if (buf_X_)          clReleaseMemObject(buf_X_);
-  if (buf_Bx_)         clReleaseMemObject(buf_Bx_);
-  if (buf_conv_out_T_) clReleaseMemObject(buf_conv_out_T_);
-  if (buf_Bx_seq_)     clReleaseMemObject(buf_Bx_seq_);
-  if (buf_y_T_)        clReleaseMemObject(buf_y_T_);
-  if (buf_y_seq_)      clReleaseMemObject(buf_y_seq_);
-  if (buf_out_)        clReleaseMemObject(buf_out_);
-
   if (program_) clReleaseProgram(program_);
 }
 
 bool Convolution::ensure_buffers_(int seq_len) {
-  if (seq_len <= buf_seq_capacity_ && buf_out_) return true;
-  // (Re-)allocate at the requested capacity. Caller passes seq_len already
-  // capped to the largest expected (prefill). After that, every decode call
-  // (seq_len=1) reuses the same backing storage.
-  if (buf_in_proj_)    { clReleaseMemObject(buf_in_proj_);    buf_in_proj_ = nullptr; }
-  if (buf_in_proj_T_)  { clReleaseMemObject(buf_in_proj_T_);  buf_in_proj_T_ = nullptr; }
-  if (buf_B_)          { clReleaseMemObject(buf_B_);          buf_B_ = nullptr; }
-  if (buf_C_)          { clReleaseMemObject(buf_C_);          buf_C_ = nullptr; }
-  if (buf_X_)          { clReleaseMemObject(buf_X_);          buf_X_ = nullptr; }
-  if (buf_Bx_)         { clReleaseMemObject(buf_Bx_);         buf_Bx_ = nullptr; }
-  if (buf_conv_out_T_) { clReleaseMemObject(buf_conv_out_T_); buf_conv_out_T_ = nullptr; }
-  if (buf_Bx_seq_)     { clReleaseMemObject(buf_Bx_seq_);     buf_Bx_seq_ = nullptr; }
-  if (buf_y_T_)        { clReleaseMemObject(buf_y_T_);        buf_y_T_ = nullptr; }
-  if (buf_y_seq_)      { clReleaseMemObject(buf_y_seq_);      buf_y_seq_ = nullptr; }
-  if (buf_out_)        { clReleaseMemObject(buf_out_);        buf_out_ = nullptr; }
-
   const int H = hidden_size_;
   cl_context ctx = cl_ctx_.context();
   cl_int err = CL_SUCCESS;
-  auto alloc = [&](cl_mem* dst, size_t bytes, const char* tag) {
-    *dst = clCreateBuffer(ctx, CL_MEM_READ_WRITE, bytes, nullptr, &err);
-    if (err != CL_SUCCESS) {
-      NNOPT_ERROR_FMT("Convolution[%d]: ensure_buffers_(%s) alloc failed: %d", layer_idx_, tag, (int)err);
-      return false;
-    }
-    return true;
+  auto get = [&](cl_mem* dst, const char* name, size_t bytes) {
+    *dst = SharedScratch::get(ctx, name, bytes, &err);
+    if (!*dst) NNOPT_ERROR_FMT("Convolution[%d]: ensure_buffers_(%s) alloc failed: %d", layer_idx_, name, (int)err);
+    return *dst != nullptr;
   };
-  const size_t s = (size_t)seq_len;
-  const size_t Hs = (size_t)H * s * sizeof(nnopt_storage_t);
-  if (!alloc(&buf_in_proj_,    s * (size_t)(3*H) * sizeof(nnopt_storage_t), "in_proj"))    return false;
-  if (!alloc(&buf_in_proj_T_,  (size_t)(3*H) * s * sizeof(nnopt_storage_t), "in_proj_T"))  return false;
-  if (!alloc(&buf_B_,           Hs, "B"))            return false;
-  if (!alloc(&buf_C_,           Hs, "C"))            return false;
-  if (!alloc(&buf_X_,           Hs, "X"))            return false;
-  if (!alloc(&buf_Bx_,          Hs, "Bx"))           return false;
-  if (!alloc(&buf_conv_out_T_,  Hs, "conv_out_T"))   return false;
-  if (!alloc(&buf_Bx_seq_,      Hs, "Bx_seq"))       return false;
-  if (!alloc(&buf_y_T_,         Hs, "y_T"))          return false;
-  if (!alloc(&buf_y_seq_,       Hs, "y_seq"))        return false;
-  if (!alloc(&buf_out_,         Hs, "out"))          return false;
-  buf_seq_capacity_ = seq_len;
-  return true;
+  const size_t Hs = (size_t)H * SharedScratch::rows(seq_len) * sizeof(nnopt_storage_t);
+  return get(&buf_in_proj_,    "conv.in_proj",    3 * Hs) &&
+         get(&buf_in_proj_T_,  "conv.in_proj_T",  3 * Hs) &&
+         get(&buf_B_,          "conv.B",          Hs) &&
+         get(&buf_C_,          "conv.C",          Hs) &&
+         get(&buf_X_,          "conv.X",          Hs) &&
+         get(&buf_Bx_,         "conv.Bx",         Hs) &&
+         get(&buf_conv_out_T_, "conv.conv_out_T", Hs) &&
+         get(&buf_Bx_seq_,     "conv.Bx_seq",     Hs) &&
+         get(&buf_y_T_,        "conv.y_T",        Hs) &&
+         get(&buf_y_seq_,      "conv.y_seq",      Hs) &&
+         get(&buf_out_,        "conv.out",        Hs);
 }
 
 bool Convolution::initialize() {
@@ -113,42 +80,42 @@ bool Convolution::initialize() {
   if (!program_) return false;
 
   cl_int err = CL_SUCCESS;
-  copy_transpose_kernel_ = clCreateKernel(program_, "conv_copy_transpose", &err);
+  copy_transpose_kernel_ = cl_ctx_.shared_kernel(program_, "conv_copy_transpose", &err);
   if (err != CL_SUCCESS || !copy_transpose_kernel_) {
     NNOPT_ERROR_FMT("Convolution[%d]: clCreateKernel(conv_copy_transpose) failed: %d", layer_idx_, (int)err);
     return false;
   }
-  split_chunk3_kernel_ = clCreateKernel(program_, "conv_split_chunk3", &err);
+  split_chunk3_kernel_ = cl_ctx_.shared_kernel(program_, "conv_split_chunk3", &err);
   if (err != CL_SUCCESS || !split_chunk3_kernel_) {
     NNOPT_ERROR_FMT("Convolution[%d]: clCreateKernel(conv_split_chunk3) failed: %d", layer_idx_, (int)err);
     return false;
   }
-  elem_mul_kernel_ = clCreateKernel(program_, "conv_pointwise_mul", &err);
+  elem_mul_kernel_ = cl_ctx_.shared_kernel(program_, "conv_pointwise_mul", &err);
   if (err != CL_SUCCESS || !elem_mul_kernel_) {
     NNOPT_ERROR_FMT("Convolution[%d]: clCreateKernel(conv_pointwise_mul) failed: %d", layer_idx_, (int)err);
     return false;
   }
-  conv1d_cache_kernel_ = clCreateKernel(program_, "conv1d_causal_with_cache", &err);
+  conv1d_cache_kernel_ = cl_ctx_.shared_kernel(program_, "conv1d_causal_with_cache", &err);
   if (err != CL_SUCCESS || !conv1d_cache_kernel_) {
     NNOPT_ERROR_FMT("Convolution[%d]: clCreateKernel(conv1d_causal_with_cache) failed: %d", layer_idx_, (int)err);
     return false;
   }
-  update_cache_kernel_ = clCreateKernel(program_, "conv_update_state", &err);
+  update_cache_kernel_ = cl_ctx_.shared_kernel(program_, "conv_update_state", &err);
   if (err != CL_SUCCESS || !update_cache_kernel_) {
     NNOPT_ERROR_FMT("Convolution[%d]: clCreateKernel(conv_update_state) failed: %d", layer_idx_, (int)err);
     return false;
   }
-  elem_mul2_kernel_ = clCreateKernel(program_, "conv_mul_C", &err);
+  elem_mul2_kernel_ = cl_ctx_.shared_kernel(program_, "conv_mul_C", &err);
   if (err != CL_SUCCESS || !elem_mul2_kernel_) {
     NNOPT_ERROR_FMT("Convolution[%d]: clCreateKernel(conv_mul_C) failed: %d", layer_idx_, (int)err);
     return false;
   }
-  copy_transpose_back_kernel_ = clCreateKernel(program_, "conv_copy_transpose_back", &err);
+  copy_transpose_back_kernel_ = cl_ctx_.shared_kernel(program_, "conv_copy_transpose_back", &err);
   if (err != CL_SUCCESS || !copy_transpose_back_kernel_) {
     NNOPT_ERROR_FMT("Convolution[%d]: clCreateKernel(conv_copy_transpose_back) failed: %d", layer_idx_, (int)err);
     return false;
   }
-  block_decode_kernel_ = clCreateKernel(program_, "conv_block_decode", &err);
+  block_decode_kernel_ = cl_ctx_.shared_kernel(program_, "conv_block_decode", &err);
   if (err != CL_SUCCESS || !block_decode_kernel_) {
     NNOPT_ERROR_FMT("Convolution[%d]: clCreateKernel(conv_block_decode) failed: %d", layer_idx_, (int)err);
     return false;

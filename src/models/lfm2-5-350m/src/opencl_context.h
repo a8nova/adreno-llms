@@ -1,5 +1,7 @@
 #pragma once
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Define OpenCL version BEFORE including headers to avoid version conflicts
@@ -50,7 +52,15 @@ public:
 
     bool initialize(int platform_idx = 0, int device_idx = 0);
     cl_program build_program(const std::string& source, const std::string& options = "");
+    // Builds each (file, options) once per process; later calls return the same program with one more
+    // reference, so callers keep releasing what they got.
     cl_program build_program_from_file(const std::string& path, const std::string& options = "");
+
+    // Kernel `name` of `program`, created once per process and shared by every layer that asks for it
+    // (each call returns one more reference). Sharing is safe because every launch sets all of its
+    // arguments right before enqueueing, from one thread. Under NNOPT_RECORD=1 each caller gets its own
+    // kernel: a qcom recording patches arguments per kernel object. NNOPT_SHARE_KERNELS=0 does the same.
+    cl_kernel shared_kernel(cl_program program, const char* name, cl_int* err);
 
     cl_context context() const { return context_; }
     cl_command_queue queue() const { return queue_; }
@@ -84,6 +94,9 @@ private:
     cl_device_id device_ = nullptr;
     cl_context context_ = nullptr;
     cl_command_queue queue_ = nullptr;
+
+    std::map<std::string, cl_program> file_programs_;                        // path|options -> program
+    std::map<std::pair<cl_program, std::string>, cl_kernel> shared_kernels_;
 
     bool record_fns_loaded_ = false;
     clNewRecordingQCOM_fn       fn_new_recording_     = nullptr;
