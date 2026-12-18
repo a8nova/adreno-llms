@@ -65,6 +65,9 @@ public:
         // KV slots. Powers warm multi-turn chat: a follow-up only prefills its new tokens.
         int n_past = 0
     );
+    // How many leading tokens of generate()'s return value are in the KV and conv caches, i.e. what
+    // the next call may pass as n_past. 0 if that call failed.
+    int resident_tokens() const { return resident_tokens_; }
 
 private:
     OpenCLContext& cl_ctx_;
@@ -84,6 +87,7 @@ private:
     // 14 layers, attn @ {2,4,6,8,10,12}. Nothing here is baked at compile
     // time, so the same binary runs every size whose weights we load.
     int num_layers_ = 0;
+    int resident_tokens_ = 0;
     std::vector<char> is_attention_layer_;   // char, not bool, to allow vector indexing without vector<bool>
     std::vector<char> is_conv_layer_;
     std::vector<int>  attention_layer_indices_;
