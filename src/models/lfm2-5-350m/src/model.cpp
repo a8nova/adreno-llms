@@ -8,6 +8,7 @@
 #include "model_config.h"
 #include "utils.h"
 #include "gemm_q4.h"
+#include "selfcheck.h"
 #include "shared_scratch.h"
 
 #include <clblast.h>
@@ -834,10 +835,10 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
   int next_token;
   if (greedy_fast) {
     next_token = forward_greedy(prefill_ids, /*start_pos=*/past);
-    if (next_token < 0) { NNOPT_ERROR("prefill forward_greedy failed"); return ids; }
+    if (next_token < 0) { NNOPT_ERROR("prefill forward_greedy failed"); nnopt_selfcheck_invalidate_all(); return ids; }
   } else {
     auto logits = forward(prefill_ids, /*start_pos=*/past);
-    if (logits.empty()) { NNOPT_ERROR("prefill forward() returned empty logits"); return ids; }
+    if (logits.empty()) { NNOPT_ERROR("prefill forward() returned empty logits"); nnopt_selfcheck_invalidate_all(); return ids; }
     dump_logits_row(logits, /*prefill=*/true);
     next_token = sampler.sample(logits, generated);
   }
@@ -878,6 +879,7 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
 
       if (!forward_greedy_chained_enqueue(pos)) {
         NNOPT_ERROR("chained decode forward failed");
+        nnopt_selfcheck_invalidate_all();
         break;
       }
 
@@ -935,11 +937,11 @@ std::vector<int32_t> Model::generate(const std::vector<int32_t>& prompt_ids, int
     const int pos = (int)prompt_ids.size() + (i - 1);
     if (greedy_fast) {
       next_token = forward_greedy(std::vector<int32_t>{next_token}, pos);
-      if (next_token < 0) { NNOPT_ERROR("decode forward_greedy failed"); break; }
+      if (next_token < 0) { NNOPT_ERROR("decode forward_greedy failed"); nnopt_selfcheck_invalidate_all(); break; }
     } else {
       const double t0 = dtime ? now_ms() : 0.0;
       auto logits = forward(std::vector<int32_t>{next_token}, pos);
-      if (logits.empty()) { NNOPT_ERROR("decode forward() returned empty logits"); break; }
+      if (logits.empty()) { NNOPT_ERROR("decode forward() returned empty logits"); nnopt_selfcheck_invalidate_all(); break; }
       dump_logits_row(logits, /*prefill=*/false);
       const double t1 = dtime ? now_ms() : 0.0;
       next_token = sampler.sample(logits, generated);

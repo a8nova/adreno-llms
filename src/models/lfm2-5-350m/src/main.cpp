@@ -5,6 +5,7 @@
 #include "tokenizer.h"
 #include "sampler.h"
 #include "opencl_context.h"
+#include "selfcheck.h"
 #include "weights.h"
 #include "utils.h"
 #include "debug_utils.h"
@@ -679,6 +680,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "Failed to load weights from " << nnopt_weights_bin << std::endl;
         return 1;
     }
+    nnopt_selfcheck_set_model(weights.identity());
     NNOPT_CHECKPOINT("weights loaded");
 
     // Walk every quantized tensor + sibling `.scale` and hand both buffers to

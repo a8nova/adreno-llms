@@ -1,5 +1,6 @@
 #include "weights.h"
 #include "debug_utils.h"
+#include "opencl_context.h"   // nnopt_fnv1a64
 #include <fstream>
 #include <iostream>
 #include <cstring>
@@ -227,6 +228,7 @@ bool Weights::load(const std::string& bin_path, const std::string& meta_path, cl
 
     std::string meta_str((std::istreambuf_iterator<char>(meta_file)),
                           std::istreambuf_iterator<char>());
+    meta_hash_ = nnopt_fnv1a64(meta_str);
 
     std::unordered_map<std::string, std::tuple<size_t, size_t, std::vector<int>, std::string>> parsed;
     if (!parse_meta_json(meta_str, parsed)) {
@@ -318,6 +320,26 @@ void Weights::drop_pages(size_t offset, size_t size) const {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     const size_t a = (offset + page - 1) / page * page, b = (offset + size) / page * page;  // whole pages only
     if (b > a) madvise(mapped_ + a, b - a, MADV_DONTNEED);
+}
+
+std::string Weights::identity() const {
+    struct stat st;
+    if (!mapped_is_file_ || mapped_size_ == 0 || fstat(mapped_fd_, &st) != 0) return "";
+    std::string samples;
+    constexpr size_t kSamples = 64, kBytes = 4096;
+    samples.resize(kBytes);
+    uint64_t h = 0;
+    for (size_t i = 0; i < kSamples; ++i) {
+        const size_t off = mapped_size_ <= kBytes ? 0 : (mapped_size_ - kBytes) / (kSamples - 1) * i;
+        const size_t n = std::min(kBytes, mapped_size_);
+        if (pread(mapped_fd_, &samples[0], n, (off_t)off) != (ssize_t)n) return "";
+        h = h * 1099511628211ULL ^ nnopt_fnv1a64(samples);
+    }
+    char b[200];
+    snprintf(b, sizeof(b), "size %zu inode %llu mtime %lld.%09ld meta %016llx samples %016llx", mapped_size_,
+             (unsigned long long)st.st_ino, (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec,
+             (unsigned long long)meta_hash_, (unsigned long long)h);
+    return b;
 }
 
 const float* Weights::get_host(const std::string& key) const {

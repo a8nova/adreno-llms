@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <map>
 #include <string>
 #include <utility>
@@ -45,6 +46,8 @@ typedef cl_int (CL_API_CALL *clEnqueueRecordingQCOM_fn)(
     const cl_event* event_wait_list,
     cl_event* event);
 
+uint64_t nnopt_fnv1a64(const std::string& s);
+
 class OpenCLContext {
 public:
     OpenCLContext();
@@ -75,10 +78,17 @@ public:
     // Build a program with the same on-device kernel-binary cache as
     // build_program(), but standalone — derives ctx + device from the queue
     // and applies the same key (source + options + device_name + driver).
+    // from_binary: also on the very first build, return the program reloaded from the binary that was
+    // just cached, i.e. exactly what every later start will run (used by self-checked kernels).
     static cl_program build_cached_program_from_queue(
         cl_command_queue queue,
         const std::string& source,
-        const std::string& options);
+        const std::string& options,
+        bool from_binary = false);
+
+    // Hashes of the source + options and of the cached binary `program` was loaded from; "" if it was
+    // not loaded from the binary cache.
+    static std::string cached_program_identity(cl_program program);
 
     // ── cl_qcom_recordable_queues helpers (loaded via dlsym at init).
     bool has_recordable_queues() const { return record_fns_loaded_; }
