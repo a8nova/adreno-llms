@@ -101,16 +101,15 @@ static void emit_bench(double prefill_s, int n_prompt, double decode_s, int prod
     fflush(stderr);
 }
 
-// Wrap a chat template around history + the current user turn. Bonsai is a
-// reasoning model: greedy output starts with a <think>…</think> block, which
-// the app filters — we keep it raw so nothing is silently dropped here.
-// BONSAI_THINK unset = reasoning off: the assistant turn opens with a pre-closed
-// empty think block (Qwen3's enable_thinking=False form), so it answers directly.
-// Past assistant turns get that same block back when their text has none, so the
-// history renders to exactly the tokens the engine fed — which is what lets the
-// warm REPL reuse its KV cache across turns (see run_reply).
+// Wrap the chat template around history + the current user turn. The official template of these models
+// (prism-ml/Bonsai-{1.7B,4B,8B}, chat_template.jinja) has no thinking mode: every answer starts after an
+// empty, closed think block. Without that block they still write "</think>" after the answer, and the
+// app, taking everything before it for reasoning, shows an empty reply. So BONSAI_THINK, which the app
+// sets for every model it lists as a reasoning model, is ignored here; BONSAI_OPEN_THINK=1 is for tests.
+// Past assistant turns get the block too when their text has none, so the history renders to exactly
+// the tokens the engine fed: that is what lets the warm REPL reuse its KV cache (see run_reply).
 static const char* kEmptyThink = "<think>\n\n</think>\n\n";
-static bool thinking() { return getenv("BONSAI_THINK") != nullptr; }
+static bool thinking() { return getenv("BONSAI_OPEN_THINK") != nullptr; }
 
 static std::string chat_template(const std::string& system,
                                  const std::vector<std::pair<char, std::string>>& hist,
