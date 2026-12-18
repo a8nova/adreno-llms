@@ -102,21 +102,33 @@ static int    g_gpu_alloc_count     = 0;
 //
 // Why: per-token clFinish residue measured to cost 4× decode throughput on
 // SmolLM2-135M; stripping these in release mode is automatic with the macro.
+inline void nnopt_op_submit(cl_command_queue queue) {
+    static const bool finish = [] {
+        const char* e = std::getenv("NNOPT_SYNC");
+        return e && std::strcmp(e, "finish") == 0;
+    }();
+    static int since_flush = 0;
+    if (finish) { clFinish(queue); return; }
+    if (++since_flush >= 8) { since_flush = 0; clFlush(queue); }
+}
 #ifdef NNOPT_DEBUG
   #define NNOPT_DEBUG_SYNC(queue) clFinish(queue)
 #else
-  // CORRECTNESS, NOT DEBUG. This used to compile to a no-op in release, and
-  // release builds then produced garbage on EVERY device tested (Mali-G57 and
-  // Adreno 740 alike) while debug builds -- identical source, but with these
-  // clFinish calls -- answered correctly. Verified 2026-09-22 on a Galaxy
-  // A16 5G: with the sync compiled out, "What is the capital of France?"
-  // returned word soup; with it restored, "The capital of France is Paris."
+  // Release: no wait, only submit. The queue is in-order, so a kernel sees the
+  // results of the kernels before it. This was a clFinish after every op for a
+  // while, because release builds printed nonsense without it. The real bug was
+  // in Model::update_counter: a non-blocking write from a stack variable that was
+  // gone before the driver copied it. Measured on a Galaxy A16 (Mali-G57), same
+  // prompts: with that write non-blocking the replies are garbage with or without
+  // these waits; with it blocking, the replies without waits equal the replies
+  // with them, and decode goes from 2.3 to 8.2 tok/s. The one place that does need
+  // a wait is the photo attention that reads K and V through an image view of a
+  // buffer (op_siglip_encoder.cpp, flash_attn); it has its own.
   //
-  // So the port depends on this synchronisation for correct results and the
-  // name is a lie. Until the ONE dispatch that actually needs it is isolated
-  // (this is a blunt ~2x decode cost: 9 tok/s -> 4 tok/s), it stays on in
-  // release, because a fast wrong answer is worth nothing.
-  #define NNOPT_DEBUG_SYNC(queue) clFinish(queue)
+  // Submitting every few ops matters on Mali: its driver starts nothing until a
+  // flush, so without it the GPU idles while the CPU builds the whole token.
+  // NNOPT_SYNC=finish brings the old waits back for debugging.
+  #define NNOPT_DEBUG_SYNC(queue) nnopt_op_submit(queue)
 #endif
 
 #ifdef NNOPT_DEBUG

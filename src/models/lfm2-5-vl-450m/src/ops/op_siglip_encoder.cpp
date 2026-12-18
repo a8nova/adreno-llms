@@ -295,6 +295,11 @@ static bool flash_attn(OpenCLContext& cl_ctx, cl_command_queue queue,
         cl_mem K_img = wrap_kv_as_image(cl_ctx, K, kv_heads, k_rows, head_dim);
         cl_mem V_img = wrap_kv_as_image(cl_ctx, V, kv_heads, k_rows, head_dim);
         if (K_img && V_img) {
+            // K and V were just written as buffers and are read here through image
+            // views of the same memory. OpenCL only promises that such a view shows
+            // the new contents after a synchronization point, not merely because the
+            // queue is in-order, so this wait is required. One per vision layer.
+            clFinish(queue);
             const int fa_bq = 4;
             const int num_q_tiles = (q_rows + fa_bq - 1) / fa_bq;
             size_t global = (size_t)q_heads * (size_t)num_q_tiles * 64u;

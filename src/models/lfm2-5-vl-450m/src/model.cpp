@@ -616,6 +616,7 @@ bool Model::forward_greedy(const std::vector<int32_t>& input_ids, int start_pos)
     if (argmax_readback_evt_) { clReleaseEvent(argmax_readback_evt_); argmax_readback_evt_ = nullptr; }
     clEnqueueReadBuffer(queue, argmax_result_, CL_FALSE, 0, sizeof(int),
                         &argmax_result_host_, 0, nullptr, &argmax_readback_evt_);
+    clFlush(queue);  // start the GPU now, the caller prints the previous token meanwhile
     clReleaseMemObject(logits_buf);
     return true;
 }
