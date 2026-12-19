@@ -2515,10 +2515,11 @@ extern "C" int op_Vocoder(OpenCLContext& cl_ctx,
   int rc = 0;
   for (int i = 0; i < n_win && rc == 0; ++i) {
     const int start = std::min(i * (W - 2 * kMargin), T_mel - W);
-    const size_t src_o[3] = {(size_t)start * es, 0, 0}, dst_o[3] = {0, 0, 0};
-    const size_t region[3] = {(size_t)W * es, (size_t)C_mel, 1};
-    err = clEnqueueCopyBufferRect(queue, mel_in, win, src_o, dst_o, region,
-                                  (size_t)T_mel * es, 0, (size_t)W * es, 0, 0, nullptr, nullptr);
+    // One copy per row. clEnqueueCopyBufferRect would do it in one call, but Edgi's OpenCL loader does not
+    // export it, and then the whole engine fails to start.
+    for (int c = 0; c < C_mel && err == CL_SUCCESS; ++c)
+      err = clEnqueueCopyBuffer(queue, mel_in, win, ((size_t)c * T_mel + start) * es, (size_t)c * W * es,
+                                (size_t)W * es, 0, nullptr, nullptr);
     if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("op_Vocoder: window copy (%d)", (int)err); rc = -71; break; }
     std::vector<int16_t> pcm;
     rc = vocoder_window(cl_ctx, weights, queue, win, B, C_mel, W, pcm);
