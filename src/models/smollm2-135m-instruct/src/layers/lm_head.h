@@ -44,7 +44,6 @@ private:
         cl_mem image      = nullptr;
         int    row_offset = 0;
         int    row_count  = 0;
-        cl_mem out_sub    = nullptr;  // pre-created sub-buffer of decode_logits_buf_
 
         // ── int8 quantized variants (NNOPT_QUANT=int8 + embed_tokens.weight=int8).
         cl_mem int8_image = nullptr;   // CL_SIGNED_INT8 RGBA image over this tile's int8 sub-buffer

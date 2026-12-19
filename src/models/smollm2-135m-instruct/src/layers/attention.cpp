@@ -261,6 +261,8 @@ bool Attention::initialize() {
     gemv_k576_no4_img_   = clCreateKernel(block_fused_prog_, "gemv_m1_k576_no4_img", &err);
     if (err != CL_SUCCESS) gemv_k576_no4_img_ = nullptr;
     if (!nnopt_textures_allowed(cl_ctx_.device())) { if (gemv_k576_no4_img_) clReleaseKernel(gemv_k576_no4_img_); gemv_k576_no4_img_ = nullptr; }
+    const int row0 = 0;   // row0 argument: only the output layer is tiled
+    if (gemv_k576_no4_img_) clSetKernelArg(gemv_k576_no4_img_, 4, sizeof(int), &row0);
     fused_oproj_no4_img_ = clCreateKernel(block_fused_prog_, "fused_oproj_residual_m1_no4_img", &err);
     if (err != CL_SUCCESS) fused_oproj_no4_img_ = nullptr;
     if (!nnopt_textures_allowed(cl_ctx_.device())) { if (fused_oproj_no4_img_) clReleaseKernel(fused_oproj_no4_img_); fused_oproj_no4_img_ = nullptr; }
@@ -309,6 +311,8 @@ bool Attention::initialize() {
         gemv_k576_no4_img_int8_ =
             clCreateKernel(block_fused_int8_prog_, "gemv_m1_k576_no4_img_int8", &err);
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("clCreateKernel gemv_k576_int8 failed: %d", err); return false; }
+        const int row0 = 0;   // row0 argument: only the output layer is tiled
+        clSetKernelArg(gemv_k576_no4_img_int8_, 5, sizeof(int), &row0);
         fused_oproj_no4_img_int8_ =
             clCreateKernel(block_fused_int8_prog_, "fused_oproj_residual_m1_no4_img_int8", &err);
         if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("clCreateKernel oproj_int8 failed: %d", err); return false; }
