@@ -767,6 +767,11 @@ int main(int argc, char* argv[]) {
         // re-read the whole chat. A turn with the same text gets its original tokens back.
         struct Reply { std::string text; std::vector<int> ids; };
         std::vector<Reply> replies;
+        // The model holds CTX tokens. When a chat no longer fits, the oldest messages are left out (the
+        // system prompt always stays) until the prompt takes half of the room it has. `dropped` remembers
+        // the cut, so the next turns extend the same prompt instead of re-reading the chat every time.
+        const int CTX = MODEL_CONFIG::MAX_POSITION_EMBEDDINGS;
+        size_t dropped = 0;
         auto trim = [](const std::string& s) {  // the client trims replies before storing them
             const char* ws = " \t\r\n";
             const size_t a = s.find_first_not_of(ws);
@@ -794,10 +799,14 @@ int main(int argc, char* argv[]) {
             std::vector<int> ids;
             constexpr int BOS = 1, IM_START = 6, IM_END = 7;
             auto add = [&](const std::string& s){ auto e = tokenizer.encode(s, /*add_bos=*/false); ids.insert(ids.end(), e.begin(), e.end()); };
+            std::vector<size_t> start;   // where each history message starts in ids
+            std::vector<char> role;
             ids.push_back(BOS);
             if (!rq_system.empty()) { ids.push_back(IM_START); add("system\n" + rq_system); ids.push_back(IM_END); add("\n"); }
             std::vector<Reply> turns;  // this conversation's replies so far
+            const size_t head_n = ids.size();
             if (rq_usehist) for (const auto& t : load_history("history.bin")) {
+                start.push_back(ids.size()); role.push_back(t.role);
                 ids.push_back(IM_START);
                 const size_t k = turns.size();
                 if (t.role == 'A' && k < replies.size() && !replies[k].ids.empty() && replies[k].text == t.content) {
@@ -809,8 +818,42 @@ int main(int argc, char* argv[]) {
                 }
                 ids.push_back(IM_END); add("\n");
             }
+            start.push_back(ids.size());  // the new message
             ids.push_back(IM_START); add("user\n" + rq_prompt); ids.push_back(IM_END); add("\n");
             ids.push_back(IM_START); add("assistant\n");
+
+            // Keep room for the reply (at most half the context).
+            const size_t room = (size_t)(CTX - std::min(std::max(rq_max, 1), CTX / 2));
+            const size_t n_hist = role.size();
+            auto size_from = [&](size_t k) { return head_n + ids.size() - start[k]; };  // prompt size without messages 0..k-1
+            auto without = [&](size_t k) {
+                std::vector<int> v(ids.begin(), ids.begin() + head_n);
+                v.insert(v.end(), ids.begin() + start[k], ids.end());
+                return v;
+            };
+            auto extends_cache = [&](const std::vector<int>& v) {
+                return !cached_ids.empty() && cached_ids.size() < v.size() && std::equal(cached_ids.begin(), cached_ids.end(), v.begin());
+            };
+            // Same cut as last time only while it is still the same chat, i.e. the cache matches.
+            if (dropped && !(dropped <= n_hist && size_from(dropped) <= room && extends_cache(without(dropped)))) dropped = 0;
+            if (!dropped && size_from(0) > room) {
+                for (size_t k = 1; k <= n_hist; ++k) {
+                    if (k < n_hist && role[k] == 'A') continue;  // what is kept starts with a user message
+                    dropped = k;
+                    if (size_from(k) <= room / 2) break;
+                    size_t next = k + 1;
+                    while (next < n_hist && role[next] == 'A') ++next;
+                    if (next >= n_hist && size_from(k) <= room) break;  // keep the last exchange whenever it fits
+                }
+                std::cerr << "serve: context full, left out the oldest " << dropped << " of " << n_hist << " messages\n";
+            }
+            if (dropped) ids = without(dropped);
+            if (ids.size() > room) {  // one message longer than the context: keep its end, after "<|im_start|>user\n"
+                const size_t at = std::min(head_n + 1 + tokenizer.encode("user\n", false).size(), room / 2);
+                ids.erase(ids.begin() + at, ids.end() - (room - at));
+                std::cerr << "serve: message longer than the context, kept its end\n";
+            }
+            rq_max = std::min(rq_max, CTX - (int)ids.size());  // a reply ends at the limit instead of running past it
 
             SamplerConfig sc;
             sc.temperature = rq_temp; sc.top_k = rq_topk; sc.top_p = rq_topp;
@@ -831,10 +874,7 @@ int main(int argc, char* argv[]) {
             // divergence — new chat, edited history, tokenizer round-trip mismatch — falls back to a
             // full prefill (n_past=0), which is always correct.
             int n_past = 0;
-            if (!cached_ids.empty() && cached_ids.size() < ids.size() &&
-                std::equal(cached_ids.begin(), cached_ids.end(), ids.begin())) {
-                n_past = (int)cached_ids.size();
-            }
+            if (extends_cache(ids)) n_past = (int)cached_ids.size();
             auto out_ids = model.generate(ids, rq_max, sc, on_token, n_past);
             cached_ids.assign(out_ids.begin(), out_ids.begin() + std::min(out_ids.size(), (size_t)model.resident_tokens()));
             std::vector<int> reply_ids(out_ids.begin() + std::min(out_ids.size(), prompt_toks), out_ids.end());
