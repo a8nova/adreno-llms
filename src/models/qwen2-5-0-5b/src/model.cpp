@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include "model.h"
+#include "prompt_pieces.h"
 
 #include "layers/attention.h"
 #include "layers/embedding.h"
@@ -238,21 +239,13 @@ Model::~Model() {
     if (final_norm_) delete final_norm_;
 }
 
-static bool is_adreno(cl_command_queue queue) {
-    cl_device_id dev = nullptr;
-    char vendor[128] = {0};
-    clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr);
-    if (dev) clGetDeviceInfo(dev, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr);
-    return std::strstr(vendor, "QUALCOMM") || std::strstr(vendor, "Qualcomm");
-}
-
 // Submit queued work every few layers so the GPU starts while the host is still
 // queueing the rest; without it Mali waits for the readback at the end.
 // A prompt also waits for the group before the last one: CLBlast's matrix multiply copies each weight
 // into a temporary that lives until the command has run, so queueing all layers at once held a second
 // copy of the model. One group is always queued ahead, so the GPU does not idle.
 static inline void flush_every(cl_command_queue queue, int layer, int seq_len) {
-    static const bool bounded = !is_adreno(queue);   // there the wait only adds 0.1 s per message
+    static const bool bounded = !PromptPieces::is_adreno(queue);   // there the wait only adds 0.1 s per message
     if (seq_len <= 1 || !bounded) {
         if ((layer + 1) % 6 == 0) clFlush(queue);
         return;
@@ -294,6 +287,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
 
     cl_command_queue queue = cl_ctx_.queue();
     const int seq_len = (int)input_ids.size();
+    prompt_pieces().start();
 
     // Embedding: Qwen2Model.embed_tokens (RoPE models have no absolute wpe).
     cl_mem hidden = embedding_->forward(queue, input_ids, /*start_pos=*/start_pos);
@@ -484,6 +478,7 @@ int32_t Model::forward_greedy(const std::vector<int32_t>& input_ids, int start_p
 
     cl_command_queue live_q = cl_ctx_.queue();
     const int seq_len = (int)input_ids.size();
+    prompt_pieces().start();
 
     // ── Helper: dispatch lm_head + argmax on live_q, read result. ──
     // lm_head and argmax intentionally run on live_q (NOT recorded). The
