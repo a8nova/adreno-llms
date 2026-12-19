@@ -1,6 +1,7 @@
 // Reference: model_info/transformers_src/modeling_granitemoehybrid.py:121-191 GraniteMoeHybridAttention.forward
 
 #include "layers/attention.h"
+#include "prompt_pieces.h"
 #include "opencl_context.h"
 #include "weights.h"
 #include "debug_utils.h"
@@ -276,9 +277,12 @@ cl_mem Attention::forward(cl_command_queue queue, cl_mem input, int seq_len, int
     if (!set_arg_checked(gqa_scores_kernel_, 7, sizeof(int), &head_dim, "head_dim")) return fail();
     if (!set_arg_checked(gqa_scores_kernel_, 8, sizeof(float), &scale, "scale")) return fail();
 
-    size_t gws_scores[3] = {(size_t)seq_k, (size_t)q_heads, (size_t)seq_len};
-    err = clEnqueueNDRangeKernel(queue, gqa_scores_kernel_, 3, nullptr, gws_scores, nullptr, 0, nullptr, KernelProfiler::event_for("gqa_attn_scores"));
-    if (err != CL_SUCCESS) {
+    static PromptPieces::Cost scores_cost, softmax_cost, out_cost;
+    if (!prompt_pieces().run(queue, scores_cost, seq_len, [&](int, int n) { return (double)n * seq_k; }, [&](int row, int rows) {
+            size_t off[3] = {0, 0, (size_t)row}, gws_scores[3] = {(size_t)seq_k, (size_t)q_heads, (size_t)rows};
+            err = clEnqueueNDRangeKernel(queue, gqa_scores_kernel_, 3, off, gws_scores, nullptr, 0, nullptr, KernelProfiler::event_for("gqa_attn_scores"));
+            return err == CL_SUCCESS;
+        })) {
         NNOPT_ERROR_FMT("Attention[%d]: gqa_attn_scores dispatch failed (%d)", layer_idx_, err);
         return fail();
     }
@@ -289,9 +293,11 @@ cl_mem Attention::forward(cl_command_queue queue, cl_mem input, int seq_len, int
     if (!set_arg_checked(gqa_softmax_kernel_, 2, sizeof(int), &seq_k, "seq_k")) return fail();
     if (!set_arg_checked(gqa_softmax_kernel_, 3, sizeof(int), &q_heads, "q_heads")) return fail();
 
-    size_t gws_sm = (size_t)seq_len * (size_t)q_heads;
-    err = clEnqueueNDRangeKernel(queue, gqa_softmax_kernel_, 1, nullptr, &gws_sm, nullptr, 0, nullptr, KernelProfiler::event_for("gqa_softmax"));
-    if (err != CL_SUCCESS) {
+    if (!prompt_pieces().run(queue, softmax_cost, seq_len, [&](int, int n) { return (double)n * seq_k; }, [&](int row, int rows) {
+            size_t off = (size_t)row * q_heads, gws_sm = (size_t)rows * q_heads;
+            err = clEnqueueNDRangeKernel(queue, gqa_softmax_kernel_, 1, &off, &gws_sm, nullptr, 0, nullptr, KernelProfiler::event_for("gqa_softmax"));
+            return err == CL_SUCCESS;
+        })) {
         NNOPT_ERROR_FMT("Attention[%d]: gqa_softmax dispatch failed (%d)", layer_idx_, err);
         return fail();
     }
@@ -306,9 +312,11 @@ cl_mem Attention::forward(cl_command_queue queue, cl_mem input, int seq_len, int
     if (!set_arg_checked(gqa_out_kernel_, 6, sizeof(int), &kv_heads, "kv_heads")) return fail();
     if (!set_arg_checked(gqa_out_kernel_, 7, sizeof(int), &head_dim, "head_dim")) return fail();
 
-    size_t gws_out[3] = {(size_t)head_dim, (size_t)q_heads, (size_t)seq_len};
-    err = clEnqueueNDRangeKernel(queue, gqa_out_kernel_, 3, nullptr, gws_out, nullptr, 0, nullptr, KernelProfiler::event_for("gqa_attn_out"));
-    if (err != CL_SUCCESS) {
+    if (!prompt_pieces().run(queue, out_cost, seq_len, [&](int, int n) { return (double)n * seq_k; }, [&](int row, int rows) {
+            size_t off[3] = {0, 0, (size_t)row}, gws_out[3] = {(size_t)head_dim, (size_t)q_heads, (size_t)rows};
+            err = clEnqueueNDRangeKernel(queue, gqa_out_kernel_, 3, off, gws_out, nullptr, 0, nullptr, KernelProfiler::event_for("gqa_attn_out"));
+            return err == CL_SUCCESS;
+        })) {
         NNOPT_ERROR_FMT("Attention[%d]: gqa_attn_out dispatch failed (%d)", layer_idx_, err);
         return fail();
     }

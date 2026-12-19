@@ -324,7 +324,7 @@ void swiglu_fused_output_m1_v2(
     int hidden,
     float residual_scale) {                // Step 8: residual_multiplier
     const int lane = (int)get_local_id(0);
-    const int wg   = (int)get_group_id(0);  // one workgroup per output element
+    const int wg   = (int)(get_global_id(0) / WG_SIZE);  // one workgroup per output element, also with an offset
     const int s    = wg / hidden;
     const int h    = wg - s * hidden;
     if (s >= seq) return;

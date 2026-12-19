@@ -1,6 +1,7 @@
 #include "utils.h"
 #include "debug_utils.h"   // NNOPT_ERROR_FMT — used by element_add / pytorch_linear / etc.
 #include "kernel_profiler.h"
+#include "prompt_pieces.h"
 
 #include <clblast.h>       // clblast::Gemm — used by pytorch_linear (dtype-templated dispatch).
 #include <cstdio>          // snprintf for shape-based profile labels
@@ -723,6 +724,7 @@ bool pytorch_linear(cl_command_queue queue,
     char prof_label[64];
     snprintf(prof_label, sizeof(prof_label), "linear_M%d_N%d_K%d", M, N, K);
     cl_event* prof_event = KernelProfiler::event_for(prof_label);
+    auto status = clblast::StatusCode::kSuccess;
 #ifdef NNOPT_USE_FP16
     // Use the portable host-side IEEE 754 fp16 encoder defined above.
     // clblast::FloatToHalf is not portable across CLBlast builds (some
@@ -730,33 +732,40 @@ bool pytorch_linear(cl_command_queue queue,
     // build time, leading to "no member named 'FloatToHalf'" link errors).
     cl_half h_one  = static_cast<cl_half>(nnopt_f32_to_f16(1.0f));
     cl_half h_zero = static_cast<cl_half>(nnopt_f32_to_f16(0.0f));
-    auto status = clblast::Gemm<cl_half>(
-        clblast::Layout::kRowMajor,
-        clblast::Transpose::kNo,
-        clblast::Transpose::kYes,
-        M, N, K,
-        h_one,
-        x, 0, K,
-        W, 0, K,
-        h_zero,
-        out, 0, N,
-        &queue,
-        prof_event);
+    auto gemm = [&](int row, int rows) {
+        status = clblast::Gemm<cl_half>(
+            clblast::Layout::kRowMajor,
+            clblast::Transpose::kNo,
+            clblast::Transpose::kYes,
+            rows, N, K,
+            h_one,
+            x, (size_t)row * K, K,
+            W, 0, K,
+            h_zero,
+            out, (size_t)row * N, N,
+            &queue,
+            prof_event);
+        return status == clblast::StatusCode::kSuccess;
+    };
 #else
-    auto status = clblast::Gemm<float>(
-        clblast::Layout::kRowMajor,
-        clblast::Transpose::kNo,
-        clblast::Transpose::kYes,
-        M, N, K,
-        1.0f,
-        x, 0, K,
-        W, 0, K,
-        0.0f,
-        out, 0, N,
-        &queue,
-        prof_event);
+    auto gemm = [&](int row, int rows) {
+        status = clblast::Gemm<float>(
+            clblast::Layout::kRowMajor,
+            clblast::Transpose::kNo,
+            clblast::Transpose::kYes,
+            rows, N, K,
+            1.0f,
+            x, (size_t)row * K, K,
+            W, 0, K,
+            0.0f,
+            out, (size_t)row * N, N,
+            &queue,
+            prof_event);
+        return status == clblast::StatusCode::kSuccess;
+    };
 #endif
-    if (status != clblast::StatusCode::kSuccess) {
+    static PromptPieces::Cost cost{64};   // each call first copies the whole weight, about 64 rows of work
+    if (!prompt_pieces().run(queue, cost, M, [&](int, int n) { return (n + 64.0) * N * K; }, gemm)) {
         // Enrich the failure message with: (1) the CLBlast status name,
         // (2) the requested M/N/K, (3) the actual buffer sizes for x/W/out
         // alongside what the GEMM dimensions imply they should be. This
