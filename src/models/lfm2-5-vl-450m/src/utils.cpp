@@ -254,6 +254,8 @@ static bool run_gemv_m1_image(cl_command_queue queue, int N, int K, cl_mem W, cl
         clSetKernelArg(k, 1, sizeof(cl_mem), &ent->image);
         clSetKernelArg(k, 2, sizeof(cl_mem), &out);
         clSetKernelArg(k, 3, sizeof(int),    &N);
+        const int row0 = 0;
+        if (k == s_gemv_m1_k1024_no4_img) clSetKernelArg(k, 4, sizeof(int), &row0);
         const size_t WG = 64;
         size_t gws = (size_t)(N / stride) * WG;
         size_t lws = WG;
@@ -267,30 +269,29 @@ static bool run_gemv_m1_image(cl_command_queue queue, int N, int K, cl_mem W, cl
         return true;
     }
 
-    // Tiled path: dispatch once per tile, writing into out at the tile's row offset.
-    // Output row size for fp16 logits is 2 bytes -- sub-buffer offsets must be 128 B aligned.
-    // tile.row_offset x 2 bytes -- need (row_offset x 2) % 128 == 0 => row_offset % 64 == 0.
-    // CL_DEVICE_IMAGE2D_MAX_HEIGHT is 16384 on Adreno 620 (multiple of 64) -- natural alignment.
+    // Tiled path (lm_head): dispatch once per tile, writing straight into out at the tile's first row. The tiles
+    // used to write through sub-buffers of out: the CPU reads out itself, and on Adreno 620/650 it then got some
+    // old scores. Always the 4-row kernel here: with the row offset the 8-row one is 6x slower on Adreno 650
+    // (measured in lfm2-5-350m).
+    if (K != 1024 || !s_gemv_m1_k1024_no4_img) return false;
+    k = s_gemv_m1_k1024_no4_img; stride = 4;
+    snprintf(lbl, sizeof(lbl), "gemv_m1_K%d_N%d_no%d_img", K, N, stride);
     for (const auto& t : ent->tiles) {
-        cl_buffer_region region{ (size_t)t.row_offset * sizeof(nnopt_storage_t), (size_t)t.row_count * sizeof(nnopt_storage_t) };
-        cl_mem out_sub = clCreateSubBuffer(out, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-        if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("tile out_sub create: %d", err); return false; }
-
+        if (t.row_count % 4 != 0) return false;
         clSetKernelArg(k, 0, sizeof(cl_mem), &x);
         clSetKernelArg(k, 1, sizeof(cl_mem), &t.image);
-        clSetKernelArg(k, 2, sizeof(cl_mem), &out_sub);
+        clSetKernelArg(k, 2, sizeof(cl_mem), &out);
         int tile_n = t.row_count;
         clSetKernelArg(k, 3, sizeof(int), &tile_n);
+        clSetKernelArg(k, 4, sizeof(int), &t.row_offset);
         const size_t WG = 64;
         size_t gws = (size_t)(tile_n / stride) * WG;
         size_t lws = WG;
         cl_event* evt = KernelProfiler::event_for(lbl);
         err = clEnqueueNDRangeKernel(queue, k, 1, nullptr, &gws, &lws, 0, nullptr, evt);
-        clReleaseMemObject(out_sub);
         if (err != CL_SUCCESS) {
             NNOPT_ERROR_FMT("gemv_m1_image tile dispatch: %d -- DISABLING image path", err);
             s_image_path_disabled = true;
-            clReleaseMemObject(out_sub);
             return false;
         }
     }
@@ -560,26 +561,24 @@ static bool run_gemv_m1_image_int8(cl_command_queue queue, int N, int K, cl_mem 
 
     if (!a.tiles.empty()) {
         for (const auto& t : a.tiles) {
-            auto [kt, stride_t] = pick_kernel(t.row_count);
+            // Straight into out with the 4-row kernel, see the tiled path in run_gemv_m1_image.
+            cl_kernel kt = (K == 1024 && t.row_count % 4 == 0) ? s_gemv_m1_k1024_no4_img_int8 : nullptr;
+            const int stride_t = 4;
             if (!kt) return false;
-            cl_buffer_region out_region{ (size_t)t.row_offset * sizeof(nnopt_storage_t),
-                                         (size_t)t.row_count  * sizeof(nnopt_storage_t) };
             cl_int err = CL_SUCCESS;
-            cl_mem out_sub = clCreateSubBuffer(out, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &out_region, &err);
-            if (err != CL_SUCCESS || !out_sub) { NNOPT_ERROR_FMT("int8 tile out_sub: %d row=%d", err, t.row_offset); return false; }
             int tile_n = t.row_count;
             clSetKernelArg(kt, 0, sizeof(cl_mem), &x);
             clSetKernelArg(kt, 1, sizeof(cl_mem), &t.image);
             clSetKernelArg(kt, 2, sizeof(cl_mem), &t.scale_sub);
-            clSetKernelArg(kt, 3, sizeof(cl_mem), &out_sub);
+            clSetKernelArg(kt, 3, sizeof(cl_mem), &out);
             clSetKernelArg(kt, 4, sizeof(int),    &tile_n);
+            clSetKernelArg(kt, 5, sizeof(int),    &t.row_offset);
             const size_t WG = 64;
             size_t gws = (size_t)(tile_n / stride_t) * WG;
             size_t lws = WG;
             char lbl[64]; snprintf(lbl, sizeof(lbl), "gemv_m1_K%d_N%d_no%d_img_int8_tile", K, tile_n, stride_t);
             cl_event* evt = KernelProfiler::event_for(lbl);
             err = clEnqueueNDRangeKernel(queue, kt, 1, nullptr, &gws, &lws, 0, nullptr, evt);
-            clReleaseMemObject(out_sub);
             if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("int8 tile enqueue: %d row=%d", err, t.row_offset); return false; }
         }
         return true;
@@ -594,6 +593,8 @@ static bool run_gemv_m1_image_int8(cl_command_queue queue, int N, int K, cl_mem 
     clSetKernelArg(k, 2, sizeof(cl_mem), &a.scale);
     clSetKernelArg(k, 3, sizeof(cl_mem), &out);
     clSetKernelArg(k, 4, sizeof(int),    &N);
+    const int row0 = 0;
+    if (k == s_gemv_m1_k1024_no4_img_int8) clSetKernelArg(k, 5, sizeof(int), &row0);
     const size_t WG = 64;
     size_t gws = (size_t)(N / stride) * WG;
     size_t lws = WG;
