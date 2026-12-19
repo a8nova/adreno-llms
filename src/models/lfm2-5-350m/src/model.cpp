@@ -382,6 +382,45 @@ bool Model::quantized_() {
   return quant_mode_ == 1;
 }
 
+// Reading a prompt shares the GPU with the screen: the phone can draw only between two pieces of
+// submitted work, and everything already submitted runs first. 128 tokens through all layers took 3 s
+// on a Razr (Adreno 620), queued several deep, and the app stood still for up to 7 s. So the work goes
+// out in pieces of about PIECE_MS (some layers of some tokens), with at most one piece waiting behind
+// the running one. The size follows the time the pieces really take: a slow GPU gets fewer tokens per
+// pass, a fast one keeps 128 tokens and several layers per piece.
+struct PromptPacer {
+  static constexpr int MAX_TOKENS = 128;
+  int tokens = 0;        // per pass; kept for the next prompt
+  int layers = 1;        // per piece
+  int pieces = 0;        // finished in this pass
+  cl_event waiting = nullptr;
+  std::chrono::steady_clock::time_point t0;
+
+  static double piece_ms() {
+    static const double ms = [] { const char* e = std::getenv("NNOPT_PIECE_MS"); return e && std::atof(e) > 0 ? std::atof(e) : 40.0; }();
+    return ms;
+  }
+  // Hand over what is queued, then wait until the piece before it is done.
+  void piece(cl_command_queue queue) {
+    cl_event ev = nullptr;
+    if (clEnqueueMarkerWithWaitList(queue, 0, nullptr, &ev) != CL_SUCCESS) ev = nullptr;
+    clFlush(queue);
+    if (waiting) { clWaitForEvents(1, &waiting); clReleaseEvent(waiting); ++pieces; }
+    waiting = ev;
+  }
+  void begin_pass() { pieces = 0; t0 = std::chrono::steady_clock::now(); }
+  void end_pass(int n, int step, int num_layers) {
+    if (pieces < 1) return;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / pieces;
+    const double per_layer = ms / layers;              // n tokens through one layer
+    const int fit = (int)(n * piece_ms() / std::max(per_layer, 0.01));
+    tokens = std::min(MAX_TOKENS, std::max(step, fit / step * step));
+    layers = std::min(num_layers, std::max(1, (int)(piece_ms() / (per_layer * tokens / n))));
+  }
+  void finish() { if (waiting) { clReleaseEvent(waiting); waiting = nullptr; } }
+};
+static PromptPacer g_pacer;
+
 // Embedding + every decoder layer for n tokens at start_pos. Returns the hidden-state buffer
 // [n, H] (BORROWED: the embedding's persistent output, updated in place by the residual adds).
 cl_mem Model::run_layers_(cl_command_queue queue, const int32_t* ids, int n, int start_pos) {
@@ -403,6 +442,7 @@ cl_mem Model::run_layers_(cl_command_queue queue, const int32_t* ids, int n, int
     cl_mem mlp_out = ffn_norm ? mlp_[i]->forward(queue, ffn_norm, n) : nullptr;
     if (!mlp_out) { NNOPT_ERROR_FMT("run_layers_: layer %d mlp failed (n=%d)", i, n); return nullptr; }
     element_add_inplace(queue, utils_program_, hidden, mlp_out, elems);
+    if ((i + 1) % g_pacer.layers == 0 || i + 1 == num_layers_) g_pacer.piece(queue);
   }
   return hidden;
 }
@@ -411,7 +451,7 @@ cl_mem Model::run_layers_(cl_command_queue queue, const int32_t* ids, int n, int
 // including the 65536-row lm_head and a blocking logits readback that were thrown away for all
 // but the last token. Here:
 //   * batched (gemm_q4 built + validated on this device): the prompt goes through each layer in
-//     chunks of NNOPT_PREFILL_CHUNK tokens (default 128); KV and conv state continue across
+//     passes sized by PromptPacer (NNOPT_PREFILL_CHUNK fixes the size); KV and conv state continue across
 //     chunks exactly like a prefix-cache follow-up (start_pos > 0);
 //   * otherwise: same per-token layer loop as before, minus the per-token lm_head and readback;
 // then the final norm + lm_head run on the last prompt row only (M=1 GEMV path).
@@ -429,22 +469,26 @@ cl_mem Model::quant_prefill_logits_(const std::vector<int32_t>& input_ids, int s
   cl_mem hidden = nullptr;
   int last_rows = 1;
   if (batched) {
-    int chunk = 128;
-    if (const char* c = std::getenv("NNOPT_PREFILL_CHUNK"); c && std::atoi(c) > 0) chunk = std::atoi(c);
-    for (int off = 0; off < n; off += chunk) {
-      const int m = std::min(chunk, n - off);
+    const int step = nnopt_qgemm_rows();
+    const char* fixed = std::getenv("NNOPT_PREFILL_CHUNK");
+    if (fixed && std::atoi(fixed) > 0) g_pacer.tokens = std::atoi(fixed);
+    if (g_pacer.tokens <= 0) g_pacer.tokens = 32;   // first pass: measured, then sized
+    for (int off = 0; off < n; off += last_rows) {
+      const int left = n - off, most = std::min(g_pacer.tokens * 3 / 2, (int)PromptPacer::MAX_TOKENS);
+      const int m = last_rows = left <= most ? left : g_pacer.tokens;   // no extra pass for a short rest
+      g_pacer.begin_pass();
       hidden = run_layers_(queue, input_ids.data() + off, m, start_pos + off);
       if (!hidden) return nullptr;
-      last_rows = m;
-      clFlush(queue);
+      if (!(fixed && std::atoi(fixed) > 0) && m >= step) g_pacer.end_pass(m, step, num_layers_);
     }
   } else {
+    g_pacer.layers = num_layers_;   // one token is one piece
     for (int i = 0; i < n; ++i) {
       hidden = run_layers_(queue, input_ids.data() + i, 1, start_pos + i);
       if (!hidden) return nullptr;
-      clFlush(queue);
     }
   }
+  g_pacer.finish();
 
   cl_int err = CL_SUCCESS;
   const size_t row_bytes = (size_t)H * sizeof(nnopt_storage_t);
