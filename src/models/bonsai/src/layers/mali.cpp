@@ -143,6 +143,7 @@ void DeviceModel::mali_forward(const int* tokens, int M, int pos0, bool want_log
         run2(km_swiglu_, (size_t)FF / 4, M, "m.swiglu");
         gemv(w.wd, mh_, H, FF, "m.wd");
         if (flush_every_ > 0 && (L + 1) % flush_every_ == 0) clFlush(q);
+        if (!want_logits && (L + 1) % piece_layers_ == 0 && L + 1 < m_.layers) hand_over_piece();
     }
     if (!want_logits) return;
     rms(mh_, one, out_norm_, "m.rmsf");

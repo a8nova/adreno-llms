@@ -139,7 +139,9 @@ class DeviceModel {
     // {pos, pos + 1} for every position, alive as long as the model. The counter write is
     // non-blocking, so its source must still hold the same values when the GPU gets to it.
     std::vector<int> ctr_;
-    cl_event prompt_ev_ = nullptr;   // end of the previous read_prompt pass
+    cl_event prompt_ev_ = nullptr;   // end of the piece of prompt work handed over last
+    int piece_layers_ = 4;           // layers per piece, from the measured time of a pass
+    void hand_over_piece();
 
     void build_programs(const std::string& kdir);
     cl_mem make_bits_image(cl_mem buf, size_t texels);

@@ -3,6 +3,7 @@
 // kernel dispatch helpers live in layers/{attention,mlp,embedding,layer_norm}.cpp.
 #include "model.h"
 
+#include <chrono>
 #include <atomic>
 
 // Architectures this runtime has kernels for. The forward pass below is a
@@ -234,21 +235,34 @@ void DeviceModel::prefill(const int* tokens, int M, int pos0) {
                                 (size_t)H * ES, 0, nullptr, nullptr), "p.x");
 }
 
-int DeviceModel::read_prompt(const int* tokens, int n, int pos0) {
-    const int M = mali_fwd_ ? std::min(n, mali_mb_) : 1;
-    if (mali_fwd_) mali_forward(tokens, M, pos0, false);
-    else       forward(tokens[0], pos0, false);
-    if (!is_mali_) return M;   // Adreno: enqueue everything, as before (the flushes cost it about 10%)
-    // Keep two passes in flight: enough that the GPU never waits for the host, few enough that
-    // Stop, the progress lines and the measured time follow the GPU and not the enqueueing.
+// Hand over the queued work, then wait for the piece before it. Two pieces in flight: enough that the
+// GPU never waits for the host, few enough that the screen, which needs the same GPU, is drawn in
+// between (8 tokens through all layers take 0.3 s on a Galaxy A06), and that Stop, the progress lines
+// and the measured time follow the GPU and not the enqueueing.
+void DeviceModel::hand_over_piece() {
     cl_event done = nullptr;
     CLCHECK(clEnqueueMarkerWithWaitList(ocl_.queue(), 0, nullptr, &done), "prompt marker");
     clFlush(ocl_.queue());
     if (prompt_ev_) {
-        CLCHECK(clWaitForEvents(1, &prompt_ev_), "prompt pass");
+        CLCHECK(clWaitForEvents(1, &prompt_ev_), "prompt piece");
         clReleaseEvent(prompt_ev_);
     }
     prompt_ev_ = done;
+}
+
+int DeviceModel::read_prompt(const int* tokens, int n, int pos0) {
+    const int M = mali_fwd_ ? std::min(n, mali_mb_) : 1;
+    const bool paced = prompt_ev_ != nullptr;   // the pass before this one set the pace
+    const auto t0 = std::chrono::steady_clock::now();
+    if (mali_fwd_) mali_forward(tokens, M, pos0, false);
+    else       forward(tokens[0], pos0, false);
+    if (!is_mali_) return M;   // Adreno: enqueue everything, as before (the flushes cost it about 10%)
+    hand_over_piece();
+    if (mali_fwd_ && paced && M == mali_mb_) {
+        constexpr double PIECE_MS = 40;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        piece_layers_ = std::max(1, std::min(m_.layers, (int)(PIECE_MS * m_.layers / std::max(ms, 1.0))));
+    }
     return M;
 }
 
