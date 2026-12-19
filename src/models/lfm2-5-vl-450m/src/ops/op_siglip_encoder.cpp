@@ -315,7 +315,7 @@ static bool flash_attn(OpenCLContext& cl_ctx, cl_command_queue queue,
                       set_arg_local(k_img, 8, sizeof(int),    &kv_heads, "kv_heads") &&
                       set_arg_local(k_img, 9, sizeof(int),    &head_dim, "head_dim") &&
                       set_arg_local(k_img, 10, sizeof(float), &scale, "scale") &&
-                      lfm2_kernel1_lws(queue, k_img, global, local, "siglip_flash_attn_prefill_img");
+                      lfm2_kernel1_lws(queue, k_img, global, local, "siglip_flash_attn_prefill_img", (size_t)k_rows);
             // Images are zero-copy views; releasing here is safe because the
             // kernel's clEnqueueNDRange has already taken its retain count.
             clReleaseMemObject(K_img);
@@ -347,7 +347,7 @@ static bool flash_attn(OpenCLContext& cl_ctx, cl_command_queue queue,
         !set_arg_local(k, 8, sizeof(int),    &kv_heads, "kv_heads") ||
         !set_arg_local(k, 9, sizeof(int),    &head_dim, "head_dim") ||
         !set_arg_local(k, 10, sizeof(float), &scale, "scale")) return false;
-    return lfm2_kernel1_lws(queue, k, global, local, "siglip_flash_attn_prefill");
+    return lfm2_kernel1_lws(queue, k, global, local, "siglip_flash_attn_prefill", (size_t)k_rows);
 }
 
 }  // namespace
@@ -364,6 +364,7 @@ bool siglip_vision_forward_tile(
     std::vector<float>& image_features_out) {
 
     NNOPT_CHECKPOINT("siglip_vision_forward_tile");
+    NnoptShareGpu share;
     image_features_out.clear();
     cl_command_queue queue = cl_ctx.queue();
     if (!queue || tile_rgb_u8.empty() || H_px <= 0 || W_px <= 0 || spatial_h <= 0 || spatial_w <= 0) {
@@ -823,6 +824,7 @@ bool siglip_vision_forward_batched(
     std::vector<std::vector<float>>& per_tile_features_out) {
 
     NNOPT_CHECKPOINT("siglip_vision_forward_batched");
+    NnoptShareGpu share;
     per_tile_features_out.clear();
 
     cl_command_queue queue = cl_ctx.queue();

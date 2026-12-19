@@ -8,6 +8,7 @@
 #include "model_config.h"
 
 #include <CL/cl.h>
+#include <algorithm>
 #include <string>
 
 namespace {
@@ -276,14 +277,20 @@ bool lfm2_kernel1(cl_command_queue queue, cl_kernel kernel, size_t global, const
 // Variant with explicit local work-group size. Required for kernels with
 // `reqd_work_group_size` attribute (rms_norm_rows, rms_norm_heads, gemv) —
 // without it, the runtime would pick its own LWS and the dispatch would fail.
-bool lfm2_kernel1_lws(cl_command_queue queue, cl_kernel kernel, size_t global, size_t local, const char* label) {
-    cl_int err = clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global, &local,
-                                        0, nullptr, KernelProfiler::event_for(label));
-    if (err != CL_SUCCESS) {
-        NNOPT_ERROR_FMT("%s: clEnqueueNDRangeKernel(lws=%zu) failed (%d)", label, local, (int)err);
-        return false;
+bool lfm2_kernel1_lws(cl_command_queue queue, cl_kernel kernel, size_t global, size_t local, const char* label, size_t keys_per_group) {
+    // 300,000 keys (of 64 numbers, 4 queries each) are about 100 ms on a Razr (Adreno 620).
+    size_t piece = global;
+    if (keys_per_group > 0 && NnoptShareGpu::on()) piece = std::max<size_t>(1, 300000 / keys_per_group) * local;
+    for (size_t off = 0; off < global; off += piece) {
+        const size_t part = std::min(piece, global - off);
+        cl_int err = clEnqueueNDRangeKernel(queue, kernel, 1, &off, &part, &local,
+                                            0, nullptr, KernelProfiler::event_for(label));
+        if (err != CL_SUCCESS) {
+            NNOPT_ERROR_FMT("%s: clEnqueueNDRangeKernel(lws=%zu) failed (%d)", label, local, (int)err);
+            return false;
+        }
+        NNOPT_DEBUG_SYNC(queue);
     }
-    NNOPT_DEBUG_SYNC(queue);
     return true;
 }
 

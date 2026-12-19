@@ -1173,6 +1173,9 @@ bool pytorch_linear(cl_command_queue queue,
     //
     // Dtype-templated dispatch: HGemm under fp16, SGemm under fp32. Internal
     // accumulation in CLBlast Hgemm is fp32 (verified — square sanity test).
+    // While NnoptShareGpu is on, many rows go in pieces of at most about 150 ms on a Razr (Adreno 620).
+    const int step = NnoptShareGpu::on() ? std::max(256, (int)(4e9 / N / K)) : M;
+    auto status = clblast::StatusCode::kSuccess;
 #ifdef NNOPT_USE_FP16
     // M>1 with int8-registered W: CLBlast can't read int8 directly. Dequantize
     // once into a cached fp16 scratch buffer, then run HGemm on the scratch.
@@ -1193,31 +1196,37 @@ bool pytorch_linear(cl_command_queue queue,
     // build time, leading to "no member named 'FloatToHalf'" link errors).
     cl_half h_one  = static_cast<cl_half>(nnopt_f32_to_f16(1.0f));
     cl_half h_zero = static_cast<cl_half>(nnopt_f32_to_f16(0.0f));
-    auto status = clblast::Gemm<cl_half>(
-        clblast::Layout::kRowMajor,
-        clblast::Transpose::kNo,
-        clblast::Transpose::kYes,
-        M, N, K,
-        h_one,
-        x, 0, K,
-        W_for_gemm, 0, K,
-        h_zero,
-        out, 0, N,
-        &queue,
-        nullptr);
+    for (int row = 0; row < M && status == clblast::StatusCode::kSuccess; row += step) {
+        status = clblast::Gemm<cl_half>(
+            clblast::Layout::kRowMajor,
+            clblast::Transpose::kNo,
+            clblast::Transpose::kYes,
+            std::min(step, M - row), N, K,
+            h_one,
+            x, (size_t)row * K, K,
+            W_for_gemm, 0, K,
+            h_zero,
+            out, (size_t)row * N, N,
+            &queue,
+            nullptr);
+        if (row + step < M) NNOPT_DEBUG_SYNC(queue);
+    }
 #else
-    auto status = clblast::Gemm<float>(
-        clblast::Layout::kRowMajor,
-        clblast::Transpose::kNo,
-        clblast::Transpose::kYes,
-        M, N, K,
-        1.0f,
-        x, 0, K,
-        W, 0, K,
-        0.0f,
-        out, 0, N,
-        &queue,
-        nullptr);
+    for (int row = 0; row < M && status == clblast::StatusCode::kSuccess; row += step) {
+        status = clblast::Gemm<float>(
+            clblast::Layout::kRowMajor,
+            clblast::Transpose::kNo,
+            clblast::Transpose::kYes,
+            std::min(step, M - row), N, K,
+            1.0f,
+            x, (size_t)row * K, K,
+            W, 0, K,
+            0.0f,
+            out, (size_t)row * N, N,
+            &queue,
+            nullptr);
+        if (row + step < M) NNOPT_DEBUG_SYNC(queue);
+    }
 #endif
     if (status != clblast::StatusCode::kSuccess) {
         // Enrich the failure message with: (1) the CLBlast status name,
