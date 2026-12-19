@@ -19,6 +19,9 @@ bool nnopt_qgemm_has(cl_mem W);
 // Build + validate once per process. False => the caller must use per-token prefill.
 bool nnopt_qgemm_ready(cl_command_queue queue);
 
+// Rows the batched kernel works on at a time: a prompt pass is cheapest at a multiple of this.
+int nnopt_qgemm_rows();
+
 // out[M,N] = x[M,K] @ dequant(W[N,K])^T. False on any failure (caller must not fall back to
 // an fp16 GEMM on the packed bytes).
 bool nnopt_qgemm(cl_command_queue queue, int M, int N, int K, cl_mem x, cl_mem W, cl_mem out);

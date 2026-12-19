@@ -251,6 +251,8 @@ void nnopt_qgemm_register_i8(cl_mem W, cl_mem S, int N, int K) {
 
 bool nnopt_qgemm_has(cl_mem W) { return g_w.find(W) != g_w.end(); }
 
+int nnopt_qgemm_rows() { return g_use_lds ? g_bm : g_tm; }
+
 bool nnopt_qgemm_ready(cl_command_queue queue) {
   if (g_state != 0) return g_state > 0;
   g_state = -1;
