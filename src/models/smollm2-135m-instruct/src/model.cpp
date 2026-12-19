@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include "model.h"
+#include "prompt_pieces.h"
 #include "sampler.h"
 #include "mali.h"
 #include "team_gemv.h"
@@ -465,6 +466,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     NNOPT_CHECKPOINT("forward() started");
 
     const int seq_len = (int)input_ids.size();
+    prompt_pieces().start();
     if (seq_len <= 0) {
         NNOPT_ERROR("forward(): empty input_ids");
         return {};
