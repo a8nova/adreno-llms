@@ -302,6 +302,12 @@ std::string OpenCLContext::device_name() const {
     return std::string(name);
 }
 
+std::string OpenCLContext::device_version() const {
+    char version[256] = {0};
+    clGetDeviceInfo(device_, CL_DEVICE_VERSION, sizeof(version), version, nullptr);
+    return std::string(version);
+}
+
 size_t OpenCLContext::max_work_group_size() const {
     size_t size;
     clGetDeviceInfo(device_, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(size), &size, nullptr);

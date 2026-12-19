@@ -286,13 +286,19 @@ bool Model::initialize() {
 // encoder passes, about 1800 prompt tokens for 1600x1200), or resized once to at
 // most 256 tokens? Both are modes of the official Lfm2VlImageProcessorFast
 // (do_image_splitting true / false). Tiles read small print better, but cost
-// about 100 s before the first word on a Mali-G57 MC2. So: tiles on Adreno as
-// before, one resized picture elsewhere. NNOPT_VLM_SPLIT=1/0 overrides.
+// about 100 s before the first word on a Mali-G57 MC2 and 135 s on a Razr
+// (Adreno 620), where every follow-up then also re-reads them. So: tiles on
+// Adreno 7xx and newer, one resized picture elsewhere. NNOPT_VLM_SPLIT=1/0 overrides.
 static bool split_large_photos(const OpenCLContext& cl_ctx) {
     if (const char* e = std::getenv("NNOPT_VLM_SPLIT")) {
         if (*e) return e[0] != '0';
     }
-    return cl_ctx.device_name().find("Adreno") != std::string::npos;
+    if (cl_ctx.device_name().find("Adreno") == std::string::npos) return false;
+    // The number is only in the version: "OpenCL 2.0 Adreno(TM) 620". Unknown: tiles, as before.
+    const std::string version = cl_ctx.device_version();
+    const size_t at = version.find("Adreno(TM) ");
+    const int model = at == std::string::npos ? 0 : std::atoi(version.c_str() + at + 11);
+    return model == 0 || model >= 700;
 }
 
 bool Model::set_image(const std::vector<uint8_t>& rgb_u8, int width, int height) {

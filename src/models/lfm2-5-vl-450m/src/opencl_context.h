@@ -83,6 +83,7 @@ public:
 
     // Device info
     std::string device_name() const;
+    std::string device_version() const;
     size_t max_work_group_size() const;
     size_t local_mem_size() const;
 
