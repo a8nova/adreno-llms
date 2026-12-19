@@ -404,13 +404,17 @@ __constant sampler_t kImgSampler =
 
 // K=576, image2d-backed W, 4 outputs per WG. N % 4 must be 0.
 // Dispatch: gws = (N / 4) * WG_SIZE, lws = WG_SIZE.
+// row0: first row of this image tile in out (0 when W is one image). The tiles used to write through a sub-buffer
+// of out; the CPU reads out itself, and on Adreno 620/650 that read returned old scores.
 __kernel
 __attribute__((reqd_work_group_size(WG_SIZE, 1, 1)))
 void gemv_m1_k576_no4_img(
     __global const half* x,
     __read_only image2d_t W_img,
     __global half* out,
-    const int N) {
+    const int N,
+    const int row0) {
+  out += row0;
   const int n_base = (int)get_group_id(0) * 4;
   const int tid   = (int)get_local_id(0);
   if (n_base >= N) return;

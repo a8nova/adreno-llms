@@ -22,7 +22,6 @@ LmHead::~LmHead() {
     for (auto& t : w_tiles_) {
         if (t.image)      clReleaseMemObject(t.image);
         if (t.sub_buffer) clReleaseMemObject(t.sub_buffer);
-        if (t.out_sub)    clReleaseMemObject(t.out_sub);
         if (t.int8_image) clReleaseMemObject(t.int8_image);
         if (t.int8_sub)   clReleaseMemObject(t.int8_sub);
         if (t.scale_sub)  clReleaseMemObject(t.scale_sub);
@@ -163,7 +162,6 @@ bool LmHead::initialize() {
                     t.image      = sub_img;
                     t.row_offset = row_offset;
                     t.row_count  = tile_n;
-                    t.out_sub    = nullptr;  // built lazily in forward() per output buffer
                     w_tiles_.push_back(t);
                     row_offset += tile_n;
                     rows_left  -= tile_n;
@@ -271,7 +269,6 @@ bool LmHead::initialize() {
             t.scale_sub  = sub_sc;
             t.row_offset = row_offset;
             t.row_count  = tile_n;
-            t.out_sub    = nullptr;
             w_tiles_.push_back(t);
 
             row_offset += tile_n;
@@ -318,37 +315,27 @@ cl_mem LmHead::forward(cl_command_queue queue, cl_mem hidden, int M) {
     if (M == 1 && quantized_ && img_path_ready_ && gemv_k576_no4_img_int8_) {
         // ── int8 image-backed lm_head decode fast path ──
         // Tiled int8: one dispatch per tile against int8 image + scale sub-buffer.
-        const size_t out_row_bytes = sizeof(nnopt_storage_t);  // fp16 = 2
+        // Every tile writes straight into `out`, see the note on row0 in block_fused.cl.
         for (auto& t : w_tiles_) {
-            cl_buffer_region region;
-            region.origin = (size_t)t.row_offset * out_row_bytes;
-            region.size   = (size_t)t.row_count  * out_row_bytes;
-            cl_mem out_sub = clCreateSubBuffer(out, CL_MEM_READ_WRITE,
-                                               CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-            if (err != CL_SUCCESS || !out_sub) {
-                NNOPT_ERROR_FMT("lm_head int8 tile out_sub failed: %d", err);
-                clReleaseMemObject(out);
-                return nullptr;
-            }
             cl_kernel kk = gemv_k576_no4_img_int8_;
             if (clSetKernelArg(kk, 0, sizeof(cl_mem), &hidden)      != CL_SUCCESS ||
                 clSetKernelArg(kk, 1, sizeof(cl_mem), &t.int8_image)!= CL_SUCCESS ||
                 clSetKernelArg(kk, 2, sizeof(cl_mem), &t.scale_sub) != CL_SUCCESS ||
-                clSetKernelArg(kk, 3, sizeof(cl_mem), &out_sub)     != CL_SUCCESS) {
+                clSetKernelArg(kk, 3, sizeof(cl_mem), &out)         != CL_SUCCESS) {
                 NNOPT_ERROR("lm_head int8 setarg failed");
-                clReleaseMemObject(out_sub); clReleaseMemObject(out);
+                clReleaseMemObject(out);
                 return nullptr;
             }
             int tile_n = t.row_count;
-            if (clSetKernelArg(kk, 4, sizeof(int), &tile_n) != CL_SUCCESS) {
-                clReleaseMemObject(out_sub); clReleaseMemObject(out);
+            if (clSetKernelArg(kk, 4, sizeof(int), &tile_n) != CL_SUCCESS ||
+                clSetKernelArg(kk, 5, sizeof(int), &t.row_offset) != CL_SUCCESS) {
+                clReleaseMemObject(out);
                 return nullptr;
             }
             const size_t WG = 64;
             size_t gws = (size_t)(tile_n / 4) * WG;
             size_t lws = WG;
             err = nnopt_prof::enqueue(queue, kk, 1, nullptr, &gws, &lws, 0, nullptr, nullptr);
-            clReleaseMemObject(out_sub);
             if (err != CL_SUCCESS) {
                 NNOPT_ERROR_FMT("lm_head int8 dispatch failed: %d", err);
                 clReleaseMemObject(out);
@@ -362,9 +349,7 @@ cl_mem LmHead::forward(cl_command_queue queue, cl_mem hidden, int M) {
     if (M == 1 && img_path_ready_ && gemv_k576_no4_img_ && !team_gemv::Ctx::get(cl_ctx_).enabled()) {
         // ── Image-backed decode fast path ──
         // Single-image: one dispatch over the whole V×H weight as one image.
-        // Tiled: dispatch per tile, writing to a sub-buffer of `out` covering
-        // that tile's row range. Sub-buffers are cached per tile so we don't
-        // pay clCreateSubBuffer cost on every decode step.
+        // Tiled: one dispatch per tile.
         const int K_PIX = H / 4;
         (void)K_PIX;
 
@@ -373,37 +358,28 @@ cl_mem LmHead::forward(cl_command_queue queue, cl_mem hidden, int M) {
             err = clSetKernelArg(gemv_k576_no4_img_, 1, sizeof(cl_mem), &w_image_single_); if (err != CL_SUCCESS) goto img_failed;
             err = clSetKernelArg(gemv_k576_no4_img_, 2, sizeof(cl_mem), &out);             if (err != CL_SUCCESS) goto img_failed;
             err = clSetKernelArg(gemv_k576_no4_img_, 3, sizeof(int),    &V);               if (err != CL_SUCCESS) goto img_failed;
+            const int row0 = 0;
+            err = clSetKernelArg(gemv_k576_no4_img_, 4, sizeof(int),    &row0);            if (err != CL_SUCCESS) goto img_failed;
             const size_t WG = 64;
             size_t gws = (size_t)(V / 4) * WG;
             size_t lws = WG;
             err = nnopt_prof::enqueue(queue, gemv_k576_no4_img_, 1, nullptr, &gws, &lws, 0, nullptr, nullptr);
             if (err != CL_SUCCESS) goto img_failed;
         } else {
-            // Tiled path. `out` changes between calls (allocated above), so
-            // we build per-tile sub-buffers per call. Cheap on Adreno (~µs)
-            // but in a future pass move to persistent decode_logits_buf_
-            // and cache the sub-buffers.
-            const size_t out_row_bytes = sizeof(nnopt_storage_t);  // fp16 = 2
+            // Tiled path. Every tile writes straight into `out` at its first row. Do not write `out` through
+            // sub-buffers: the CPU reads `out` itself, and on Adreno 620/650 it then got some old scores.
             for (auto& t : w_tiles_) {
-                cl_buffer_region region;
-                region.origin = (size_t)t.row_offset * out_row_bytes;
-                region.size   = (size_t)t.row_count  * out_row_bytes;
-                cl_mem out_sub = clCreateSubBuffer(out, CL_MEM_READ_WRITE,
-                                                   CL_BUFFER_CREATE_TYPE_REGION,
-                                                   &region, &err);
-                if (err != CL_SUCCESS || !out_sub) { NNOPT_ERROR_FMT("lm_head tile out_sub failed: %d", err); goto img_failed; }
-
-                err = clSetKernelArg(gemv_k576_no4_img_, 0, sizeof(cl_mem), &hidden);  if (err != CL_SUCCESS) { clReleaseMemObject(out_sub); goto img_failed; }
-                err = clSetKernelArg(gemv_k576_no4_img_, 1, sizeof(cl_mem), &t.image); if (err != CL_SUCCESS) { clReleaseMemObject(out_sub); goto img_failed; }
-                err = clSetKernelArg(gemv_k576_no4_img_, 2, sizeof(cl_mem), &out_sub); if (err != CL_SUCCESS) { clReleaseMemObject(out_sub); goto img_failed; }
+                err = clSetKernelArg(gemv_k576_no4_img_, 0, sizeof(cl_mem), &hidden);  if (err != CL_SUCCESS) goto img_failed;
+                err = clSetKernelArg(gemv_k576_no4_img_, 1, sizeof(cl_mem), &t.image); if (err != CL_SUCCESS) goto img_failed;
+                err = clSetKernelArg(gemv_k576_no4_img_, 2, sizeof(cl_mem), &out);     if (err != CL_SUCCESS) goto img_failed;
                 int tile_n = t.row_count;
-                err = clSetKernelArg(gemv_k576_no4_img_, 3, sizeof(int),    &tile_n);  if (err != CL_SUCCESS) { clReleaseMemObject(out_sub); goto img_failed; }
+                err = clSetKernelArg(gemv_k576_no4_img_, 3, sizeof(int),    &tile_n);  if (err != CL_SUCCESS) goto img_failed;
+                err = clSetKernelArg(gemv_k576_no4_img_, 4, sizeof(int),    &t.row_offset); if (err != CL_SUCCESS) goto img_failed;
 
                 const size_t WG = 64;
                 size_t gws = (size_t)(tile_n / 4) * WG;
                 size_t lws = WG;
                 err = nnopt_prof::enqueue(queue, gemv_k576_no4_img_, 1, nullptr, &gws, &lws, 0, nullptr, nullptr);
-                clReleaseMemObject(out_sub);
                 if (err != CL_SUCCESS) goto img_failed;
             }
         }
