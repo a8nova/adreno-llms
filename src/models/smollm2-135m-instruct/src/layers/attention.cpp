@@ -10,6 +10,7 @@
 //   PROG-01 — programs built once in initialize()
 
 #include "layers/attention.h"
+#include "prompt_pieces.h"
 #include "texture_policy.h"
 #include "team_gemv.h"
 #include "opencl_context.h"
@@ -532,9 +533,13 @@ cl_mem Attention::forward(cl_command_queue queue,
     if (!_set_arg_checked(scores_kernel_, 7, sizeof(int), &D, "head_dim"))          return fail_scores();
     if (!_set_arg_checked(scores_kernel_, 8, sizeof(float), &scale, "scale"))       return fail_scores();
     {
-        size_t gws_s[3] = { (size_t)QH, (size_t)seq_q, (size_t)seq_k };
-        err = nnopt_prof::enqueue(queue, scores_kernel_, 3, nullptr, gws_s, nullptr, 0, nullptr, nullptr);
-        if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("scores dispatch failed: %d", err); return fail_scores(); }
+        static PromptPieces::Cost cost;
+        if (!prompt_pieces().run(queue, cost, seq_q, [&](int r, int n) { return (start_pos + r + n / 2.0) * n; },  // the rest is masked
+                                 [&](int row, int rows) {
+                size_t off[3] = { 0, (size_t)row, 0 }, gws_s[3] = { (size_t)QH, (size_t)rows, (size_t)seq_k };
+                err = nnopt_prof::enqueue(queue, scores_kernel_, 3, off, gws_s, nullptr, 0, nullptr, nullptr);
+                return err == CL_SUCCESS;
+            })) { NNOPT_ERROR_FMT("scores dispatch failed: %d", err); return fail_scores(); }
     }
 
     // PREFILL-DUMP: pre-softmax raw QK^T / sqrt(D) scores. Useful for
@@ -553,9 +558,14 @@ cl_mem Attention::forward(cl_command_queue queue,
         if (!_set_arg_checked(softmax_kernel_, 2, sizeof(int), &seq_k, "seq_k"))      return fail_scores();
         if (!_set_arg_checked(softmax_kernel_, 3, sizeof(int), &total_rows, "total_rows")) return fail_scores();
 
-        size_t gws_sm = (size_t)total_rows;
-        err = nnopt_prof::enqueue(queue, softmax_kernel_, 1, nullptr, &gws_sm, nullptr, 0, nullptr, nullptr);
-        if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("softmax dispatch failed: %d", err); return fail_scores(); }
+        static PromptPieces::Cost cost;
+        auto softmax = [&](int row, int rows) {
+            size_t off = (size_t)row, gws_sm = (size_t)rows;
+            err = nnopt_prof::enqueue(queue, softmax_kernel_, 1, &off, &gws_sm, nullptr, 0, nullptr, nullptr);
+            return err == CL_SUCCESS;
+        };
+        if (!(seq_q == 1 ? softmax(0, total_rows) :
+              prompt_pieces().run(queue, cost, total_rows, [&](int, int n) { return (double)n * seq_k; }, softmax))) { NNOPT_ERROR_FMT("softmax dispatch failed: %d", err); return fail_scores(); }
     }
 
     // PREFILL-DUMP: post-softmax attention probabilities. HF Llama reassigns
@@ -590,9 +600,12 @@ cl_mem Attention::forward(cl_command_queue queue,
     if (!_set_arg_checked(out_kernel_, 7, sizeof(int), &D, "head_dim"))          return fail_out();
     {
         // Vec4 output: each thread emits 4 d-values, so D dim becomes D/4.
-        size_t gws_o[3] = { (size_t)QH, (size_t)seq_q, (size_t)(D / 4) };
-        err = nnopt_prof::enqueue(queue, out_kernel_, 3, nullptr, gws_o, nullptr, 0, nullptr, nullptr);
-        if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("attn_out dispatch failed: %d", err); return fail_out(); }
+        static PromptPieces::Cost cost;
+        if (!prompt_pieces().run(queue, cost, seq_q, [&](int, int n) { return (double)n * seq_k; }, [&](int row, int rows) {
+                size_t off[3] = { 0, (size_t)row, 0 }, gws_o[3] = { (size_t)QH, (size_t)rows, (size_t)(D / 4) };
+                err = nnopt_prof::enqueue(queue, out_kernel_, 3, off, gws_o, nullptr, 0, nullptr, nullptr);
+                return err == CL_SUCCESS;
+            })) { NNOPT_ERROR_FMT("attn_out dispatch failed: %d", err); return fail_out(); }
     }
 
     // PREFILL-DUMP: attention output before o_proj — HF Llama binds this to
