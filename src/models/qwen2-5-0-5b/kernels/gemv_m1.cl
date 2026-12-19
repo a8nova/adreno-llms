@@ -577,13 +577,17 @@ __constant sampler_t kImgSampler =
 #ifdef USE_FP16
 
 // K=896, image2d-backed W, 4 outputs per WG (no4). N % 4 == 0.
+// row0: first row of this image tile in out (0 when W is one image). The tiles used to write through a sub-buffer
+// of out; the CPU reads out itself, and on Adreno 620/650 that read returned old scores.
 __kernel
 __attribute__((reqd_work_group_size(WG_SIZE, 1, 1)))
 void gemv_m1_k896_no4_img(
     __global const storage_t* x,
     __read_only image2d_t W_img,
     __global storage_t* out,
-    const int N) {
+    const int N,
+    const int row0) {
+  out += row0;
   const int K       = 896;
   const int K_PIX   = K / 4;          // 224 vec4-pixels per row of W
   const int n_base  = (int)get_group_id(0) * 4;

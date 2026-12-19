@@ -274,43 +274,6 @@ static GemvM1State::WImageEntry get_or_create_w_image(
     return kEmpty;
 }
 
-// Cache for sub-buffers of a given output cl_mem at (offset_bytes, size_bytes).
-// Reused across decode steps if the same (out, offset, size) tuple recurs.
-// Adreno's clCreateSubBuffer is cheap (~few µs) but pooling avoids per-call cost.
-namespace {
-struct OutSubKey {
-    cl_mem buf;
-    size_t off;
-    size_t sz;
-    bool operator==(const OutSubKey& o) const {
-        return buf == o.buf && off == o.off && sz == o.sz;
-    }
-};
-struct OutSubKeyHash {
-    size_t operator()(const OutSubKey& k) const {
-        size_t h = (size_t)k.buf;
-        h = h * 0x9e3779b97f4a7c15ULL ^ k.off;
-        h = h * 0x9e3779b97f4a7c15ULL ^ k.sz;
-        return h;
-    }
-};
-static std::unordered_map<OutSubKey, cl_mem, OutSubKeyHash> g_out_sub_cache;
-}
-
-static cl_mem get_or_create_out_sub(cl_mem out, size_t off_bytes, size_t sz_bytes) {
-    OutSubKey key{out, off_bytes, sz_bytes};
-    auto it = g_out_sub_cache.find(key);
-    if (it != g_out_sub_cache.end()) return it->second;
-
-    cl_buffer_region region{off_bytes, sz_bytes};
-    cl_int err = CL_SUCCESS;
-    cl_mem sub = clCreateSubBuffer(out, CL_MEM_READ_WRITE,
-                                   CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-    if (err != CL_SUCCESS || !sub) return nullptr;
-    g_out_sub_cache[key] = sub;
-    return sub;
-}
-
 // Returns true if the call site was handled by gemv_m1; false ⇒ fall through to CLBlast.
 // Routing rules:
 //   M == 1, K ∈ {896, 4864}:
@@ -351,6 +314,8 @@ static bool try_gemv_m1(cl_command_queue queue,
             err = clSetKernelArg(k_img, 1, sizeof(cl_mem), &img_entry.image); if (err != CL_SUCCESS) goto fallback_buffer;
             err = clSetKernelArg(k_img, 2, sizeof(cl_mem), &out);             if (err != CL_SUCCESS) goto fallback_buffer;
             err = clSetKernelArg(k_img, 3, sizeof(int),    &N);               if (err != CL_SUCCESS) goto fallback_buffer;
+            const int row0 = 0;
+            if (K == 896) { err = clSetKernelArg(k_img, 4, sizeof(int), &row0); if (err != CL_SUCCESS) goto fallback_buffer; }
             size_t lws = (size_t)GEMV_WG;
             size_t gws = (size_t)(N / stride) * lws;
             err = nnopt_prof::enqueue(queue, k_img, 1, nullptr, &gws, &lws,
@@ -368,24 +333,18 @@ static bool try_gemv_m1(cl_command_queue queue,
             s.w_image_skip[W] = 1;
         }
 
-        // Tiled path: lm_head and any future weight whose row count exceeds
-        // the device's image2d height limit. Each tile is a standard-layout
-        // sub-image; we dispatch the same image kernel once per tile, with a
-        // sub-buffer of `out` so the kernel writes to the correct row range.
-        if (!img_entry.tiles.empty() && k_img) {
-            const size_t out_row_bytes = sizeof(uint16_t);  // fp16 logits
+        // Tiled path: lm_head (K=896), whose row count exceeds the device's image2d height limit. One dispatch
+        // per tile, each writing straight into `out` at its first row. The tiles used to write through
+        // sub-buffers of `out`: the CPU reads `out` itself, and on Adreno 620/650 it then got some old scores.
+        if (!img_entry.tiles.empty() && k_img && K == 896) {
             cl_int err = CL_SUCCESS;
             for (const auto& t : img_entry.tiles) {
-                size_t off_bytes = (size_t)t.row_offset * out_row_bytes;
-                size_t sz_bytes  = (size_t)t.row_count  * out_row_bytes;
-                cl_mem out_sub = get_or_create_out_sub(out, off_bytes, sz_bytes);
-                if (!out_sub) { err = CL_OUT_OF_RESOURCES; break; }
-
                 err = clSetKernelArg(k_img, 0, sizeof(cl_mem), &x);       if (err != CL_SUCCESS) break;
                 err = clSetKernelArg(k_img, 1, sizeof(cl_mem), &t.image); if (err != CL_SUCCESS) break;
-                err = clSetKernelArg(k_img, 2, sizeof(cl_mem), &out_sub); if (err != CL_SUCCESS) break;
+                err = clSetKernelArg(k_img, 2, sizeof(cl_mem), &out);     if (err != CL_SUCCESS) break;
                 int tile_n = t.row_count;
                 err = clSetKernelArg(k_img, 3, sizeof(int),    &tile_n);  if (err != CL_SUCCESS) break;
+                err = clSetKernelArg(k_img, 4, sizeof(int),    &t.row_offset); if (err != CL_SUCCESS) break;
 
                 size_t lws = (size_t)GEMV_WG;
                 size_t gws = (size_t)(tile_n / 4) * lws;
