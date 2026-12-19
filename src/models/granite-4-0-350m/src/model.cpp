@@ -2,6 +2,7 @@
 // This will be filled in by the agent after layer implementation.
 
 #include "model.h"
+#include "prompt_pieces.h"
 #include "sampler.h"
 #include "debug_utils.h"
 #include "model_config.h"
@@ -233,21 +234,13 @@ static double g_fw_logits_read_ms = 0.0;
 static double g_fw_logits_cvt_ms  = 0.0;
 static int    g_fw_calls       = 0;
 
-static bool is_adreno(cl_command_queue queue) {
-    cl_device_id dev = nullptr;
-    char vendor[128] = {0};
-    clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr);
-    if (dev) clGetDeviceInfo(dev, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr);
-    return std::strstr(vendor, "QUALCOMM") || std::strstr(vendor, "Qualcomm");
-}
-
 // Submit queued work every few layers so the GPU starts while the host is still
 // queueing the rest; without it Mali waits for the readback at the end.
 // A prompt also waits for the group before the last one: CLBlast's matrix multiply copies each weight
 // into a temporary that lives until the command has run, so queueing all layers at once held a second
 // copy of the model. One group is always queued ahead, so the GPU does not idle.
 static inline void flush_every(cl_command_queue queue, int layer, int seq_len) {
-    static const bool bounded = !is_adreno(queue);   // there the wait only adds 0.1 s per message
+    static const bool bounded = !PromptPieces::is_adreno(queue);   // there the wait only adds 0.1 s per message
     if (seq_len <= 1 || !bounded) {
         if ((layer + 1) % 7 == 0) clFlush(queue);
         return;
@@ -279,6 +272,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
     NNOPT_CHECKPOINT("forward() started");
 
     const int seq_len = (int)input_ids.size();
+    prompt_pieces().start();
     if (seq_len <= 0) {
         NNOPT_ERROR("forward(): empty input_ids");
         return {};
@@ -530,6 +524,7 @@ std::vector<float> Model::forward_decode(int32_t token_id, int start_pos) {
 int32_t Model::forward_argmax_greedy(const std::vector<int32_t>& input_ids, int start_pos) {
     NNOPT_CHECKPOINT("forward_argmax_greedy() started");
     const int seq_len = (int)input_ids.size();
+    prompt_pieces().start();
     if (seq_len <= 0) {
         NNOPT_ERROR("forward_argmax_greedy(): empty input_ids");
         return -1;

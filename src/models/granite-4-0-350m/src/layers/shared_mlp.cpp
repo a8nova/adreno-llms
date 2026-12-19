@@ -1,6 +1,7 @@
 // Reference: model_info/transformers_src/modeling_granitemoehybrid.py:761-778 GraniteMoeHybridMLP.forward
 
 #include "layers/shared_mlp.h"
+#include "prompt_pieces.h"
 #include "opencl_context.h"
 #include "weights.h"
 #include "debug_utils.h"
@@ -317,9 +318,12 @@ cl_mem SharedMlp::forward(cl_command_queue queue, cl_mem input, cl_mem residual,
 
     const int out_total = seq_len * hidden;
     if (use_v2) {
-        size_t gws_v2 = (size_t)out_total * (size_t)WG_SIZE;
-        size_t lws_v2 = (size_t)WG_SIZE;
-        err = clEnqueueNDRangeKernel(queue, k, 1, nullptr, &gws_v2, &lws_v2, 0, nullptr, KernelProfiler::event_for(prof_label));
+        static PromptPieces::Cost cost;
+        prompt_pieces().run(queue, cost, seq_len, [&](int, int n) { return (double)n; }, [&](int row, int rows) {
+            size_t off = (size_t)row * hidden * WG_SIZE, gws_v2 = (size_t)rows * hidden * WG_SIZE, lws_v2 = WG_SIZE;
+            err = clEnqueueNDRangeKernel(queue, k, 1, &off, &gws_v2, &lws_v2, 0, nullptr, KernelProfiler::event_for(prof_label));
+            return err == CL_SUCCESS;
+        });
     } else {
         size_t gws_fused = (size_t)out_total;
         err = clEnqueueNDRangeKernel(queue, k, 1, nullptr, &gws_fused, nullptr, 0, nullptr, KernelProfiler::event_for(prof_label));
