@@ -135,6 +135,7 @@ private:
     bool   quantized_();
     cl_mem buf_last_hidden_ = nullptr;    // [1, H]
     cl_mem run_layers_(cl_command_queue queue, const int32_t* ids, int n, int start_pos);
+    cl_mem last_row_(cl_command_queue queue, cl_mem hidden, int n);
     cl_mem quant_prefill_logits_(const std::vector<int32_t>& input_ids, int start_pos);
     int32_t argmax_row_(cl_command_queue queue, cl_mem row);
 
