@@ -1,6 +1,7 @@
 // Reference: model_info/transformers_src/modeling_lfm2.py:320-518 (Lfm2Model.forward, Lfm2DecoderLayer.forward, Lfm2ForCausalLM.forward)
 
 #include "model.h"
+#include "prompt_pieces.h"
 
 #include "benchmark.h"
 #include "debug_utils.h"
@@ -240,7 +241,7 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids) { retur
 std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int start_pos) {
   NNOPT_CHECKPOINT("forward() started");
 
-  const int seq_len = (int)input_ids.size();
+  int seq_len = (int)input_ids.size();
   if (seq_len <= 0) return {};
 
   // Under NNOPT_QUANT=int8 the per-row symmetric weights are int8, but
@@ -270,6 +271,8 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
   }
 
   cl_command_queue queue = cl_ctx_.queue();
+
+  if (seq_len > 1) prompt_pieces().start();
 
   // Embed
   cl_mem hidden = embedding_->forward(queue, (const int*)input_ids.data(), seq_len);
@@ -323,6 +326,13 @@ std::vector<float> Model::forward(const std::vector<int32_t>& input_ids, int sta
       return nnopt_mali_q4_active(queue) ? 1 : 0;
     }();
     if (flush_every > 0 && ((i + 1) % flush_every) == 0) clFlush(queue);
+  }
+
+  if (seq_len > 1) {
+    prompt_pieces().stop();
+    hidden = last_row_(queue, hidden, seq_len);
+    if (!hidden) return {};
+    seq_len = 1;
   }
 
   // Final pre-lm_head norm — borrowed.
@@ -447,6 +457,20 @@ cl_mem Model::run_layers_(cl_command_queue queue, const int32_t* ids, int n, int
   return hidden;
 }
 
+// Only the last prompt row needs word scores: copy it out of hidden [n, H]. BORROWED.
+cl_mem Model::last_row_(cl_command_queue queue, cl_mem hidden, int n) {
+  cl_int err = CL_SUCCESS;
+  const size_t row_bytes = (size_t)MODEL_CONFIG::HIDDEN_SIZE * sizeof(nnopt_storage_t);
+  if (!buf_last_hidden_) {
+    buf_last_hidden_ = clCreateBuffer(cl_ctx_.context(), CL_MEM_READ_WRITE, row_bytes, nullptr, &err);
+    if (err != CL_SUCCESS) { buf_last_hidden_ = nullptr; NNOPT_ERROR_FMT("alloc last_hidden: %d", err); return nullptr; }
+  }
+  err = clEnqueueCopyBuffer(queue, hidden, buf_last_hidden_, (size_t)(n - 1) * row_bytes, 0, row_bytes,
+                            0, nullptr, nullptr);
+  if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("copy last hidden row: %d", err); return nullptr; }
+  return buf_last_hidden_;
+}
+
 // Quantized prefill. The old path ran every prompt token as a full single-token forward,
 // including the 65536-row lm_head and a blocking logits readback that were thrown away for all
 // but the last token. Here:
@@ -490,17 +514,10 @@ cl_mem Model::quant_prefill_logits_(const std::vector<int32_t>& input_ids, int s
   }
   g_pacer.finish();
 
-  cl_int err = CL_SUCCESS;
-  const size_t row_bytes = (size_t)H * sizeof(nnopt_storage_t);
-  if (!buf_last_hidden_) {
-    buf_last_hidden_ = clCreateBuffer(cl_ctx_.context(), CL_MEM_READ_WRITE, row_bytes, nullptr, &err);
-    if (err != CL_SUCCESS) { buf_last_hidden_ = nullptr; NNOPT_ERROR_FMT("alloc last_hidden: %d", err); return nullptr; }
-  }
-  err = clEnqueueCopyBuffer(queue, hidden, buf_last_hidden_, (size_t)(last_rows - 1) * row_bytes, 0, row_bytes,
-                            0, nullptr, nullptr);
-  if (err != CL_SUCCESS) { NNOPT_ERROR_FMT("copy last hidden row: %d", err); return nullptr; }
+  hidden = last_row_(queue, hidden, last_rows);
+  if (!hidden) return nullptr;
 
-  cl_mem normed = embedding_norm_->forward(queue, buf_last_hidden_, 1);
+  cl_mem normed = embedding_norm_->forward(queue, hidden, 1);
   if (!normed) return nullptr;
   cl_mem W = weights_.has_tensor("lm_head.weight")
                ? weights_.get_buffer("lm_head.weight")
@@ -556,7 +573,7 @@ std::vector<float> Model::forward_decode(int32_t token_id, int start_pos) {
 int32_t Model::forward_greedy(const std::vector<int32_t>& input_ids, int start_pos) {
   if (!ensure_argmax_resources_()) return -1;
 
-  const int seq_len = (int)input_ids.size();
+  int seq_len = (int)input_ids.size();
   if (seq_len <= 0) return -1;
 
   // Same int8 prefill-via-decode-loop as the dense forward() above. The
@@ -570,6 +587,7 @@ int32_t Model::forward_greedy(const std::vector<int32_t>& input_ids, int start_p
   }
 
   cl_command_queue queue = cl_ctx_.queue();
+  if (seq_len > 1) prompt_pieces().start();
 
   cl_mem hidden = embedding_->forward(queue, (const int*)input_ids.data(), seq_len);
   if (!hidden) return -1;
@@ -617,12 +635,19 @@ int32_t Model::forward_greedy(const std::vector<int32_t>& input_ids, int start_p
     }
   }
 
+  if (seq_len > 1) {
+    prompt_pieces().stop();
+    hidden = last_row_(queue, hidden, seq_len);
+    if (!hidden) return -1;
+    seq_len = 1;
+  }
+
   // First-call recording build: AFTER the live dispatch produced this step's
   // logits, re-issue the layer block to the record_queue_ so the recording
   // captures the dispatch sequence. End the recording; subsequent decode
   // steps replay via enqueue_recording. The record_queue_ dispatches don't
   // execute (recording-only mode) — they only build the recording.
-  if (record_enabled_ && !recording_built_ && seq_len == 1) {
+  if (record_enabled_ && !recording_built_ && input_ids.size() == 1) {
     recording_ = cl_ctx_.new_recording(record_queue_);
     if (!recording_) {
       std::cerr << "RecordQ: new_recording failed; disabling" << std::endl;

@@ -5,6 +5,7 @@
 #include "kernel_profiler.h"
 #include "opencl_context.h"   // build_cached_program_from_queue for the sweep
 #include "gemm_q4.h"
+#include "prompt_pieces.h"
 #include "selfcheck.h"
 
 #include <clblast.h>       // clblast::Gemm — used by pytorch_linear (dtype-templated dispatch).
@@ -2831,6 +2832,7 @@ bool pytorch_linear(cl_command_queue queue,
     //
     // Dtype-templated dispatch: HGemm under fp16, SGemm under fp32. Internal
     // accumulation in CLBlast Hgemm is fp32 (verified — square sanity test).
+    auto status = clblast::StatusCode::kSuccess;
 #ifdef NNOPT_USE_FP16
     // M>1 (prefill) on a quantized weight: the batched q4/int8 kernel (gemm_q4.cpp). CLBlast
     // below would read the packed bytes as fp16 and produce garbage, so never fall through.
@@ -2918,36 +2920,41 @@ bool pytorch_linear(cl_command_queue queue,
     cl_half h_one  = static_cast<cl_half>(nnopt_f32_to_f16(1.0f));
     cl_half h_zero = static_cast<cl_half>(nnopt_f32_to_f16(0.0f));
     char lin_lbl[48]; snprintf(lin_lbl, sizeof(lin_lbl), "linear_M%d_K%d_N%d", M, K, N);
-    cl_event* lin_evt = KernelProfiler::event_for(lin_lbl);
-    auto status = clblast::Gemm<cl_half>(
-        clblast::Layout::kRowMajor,
-        clblast::Transpose::kNo,
-        clblast::Transpose::kYes,
-        M, N, K,
-        h_one,
-        x, 0, K,
-        W, 0, K,
-        h_zero,
-        out, 0, N,
-        &queue,
-        lin_evt);
+    auto gemm = [&](int row, int rows) {
+        status = clblast::Gemm<cl_half>(
+            clblast::Layout::kRowMajor,
+            clblast::Transpose::kNo,
+            clblast::Transpose::kYes,
+            rows, N, K,
+            h_one,
+            x, (size_t)row * K, K,
+            W, 0, K,
+            h_zero,
+            out, (size_t)row * N, N,
+            &queue,
+            KernelProfiler::event_for(lin_lbl));
+        return status == clblast::StatusCode::kSuccess;
+    };
 #else
     char lin_lbl[48]; snprintf(lin_lbl, sizeof(lin_lbl), "linear_M%d_K%d_N%d", M, K, N);
-    cl_event* lin_evt = KernelProfiler::event_for(lin_lbl);
-    auto status = clblast::Gemm<float>(
-        clblast::Layout::kRowMajor,
-        clblast::Transpose::kNo,
-        clblast::Transpose::kYes,
-        M, N, K,
-        1.0f,
-        x, 0, K,
-        W, 0, K,
-        0.0f,
-        out, 0, N,
-        &queue,
-        lin_evt);
+    auto gemm = [&](int row, int rows) {
+        status = clblast::Gemm<float>(
+            clblast::Layout::kRowMajor,
+            clblast::Transpose::kNo,
+            clblast::Transpose::kYes,
+            rows, N, K,
+            1.0f,
+            x, (size_t)row * K, K,
+            W, 0, K,
+            0.0f,
+            out, (size_t)row * N, N,
+            &queue,
+            KernelProfiler::event_for(lin_lbl));
+        return status == clblast::StatusCode::kSuccess;
+    };
 #endif
-    if (status != clblast::StatusCode::kSuccess) {
+    static PromptPieces::Cost cost{64};   // each call first copies the whole weight, about 64 rows of work
+    if (!prompt_pieces().run(queue, cost, M, [&](int, int n) { return (n + 64.0) * N * K; }, gemm)) {
         NNOPT_ERROR_FMT("pytorch_linear: CLBlast Gemm failed status=%d (M=%d N=%d K=%d)",
                         (int)status, M, N, K);
         return false;
