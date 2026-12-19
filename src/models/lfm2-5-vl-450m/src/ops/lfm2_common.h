@@ -11,7 +11,9 @@ void   lfm2_pool_reclaim();
 void   lfm2_pool_set_active(bool active);  // enable pooling only during decode (seq_len=1)
 void   lfm2_pool_clear();                  // fully release all pool memory (outstanding + free)
 bool lfm2_kernel1(cl_command_queue queue, cl_kernel kernel, size_t global, const char* label);
-bool lfm2_kernel1_lws(cl_command_queue queue, cl_kernel kernel, size_t global, size_t local, const char* label);
+// keys_per_group: for attention, how many keys one work-group reads. While NnoptShareGpu is on, a long one
+// is then handed over in several pieces; the kernel must take its group from get_global_id.
+bool lfm2_kernel1_lws(cl_command_queue queue, cl_kernel kernel, size_t global, size_t local, const char* label, size_t keys_per_group = 0);
 
 cl_mem lfm2_rms_norm(OpenCLContext& cl_ctx, Weights& weights, cl_command_queue queue,
                      cl_mem input, int rows, int cols, const std::string& weight_key);

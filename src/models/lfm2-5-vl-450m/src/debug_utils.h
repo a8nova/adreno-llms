@@ -2,6 +2,7 @@
 // Auto-generated debug utilities for crash diagnosis.
 // Included by scaffold-generated files (main.cpp, weights.cpp).
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -84,6 +85,16 @@ static inline const char* nnopt_basename(const char* path) {
 static size_t g_gpu_bytes_allocated = 0;
 static int    g_gpu_alloc_count     = 0;
 
+// Reading a photo or a prompt is seconds of GPU work, and the GPU also draws the screen, which it can
+// only do between two pieces of submitted work. While this is in scope the work is handed over in short
+// pieces, with at most one waiting behind the running one, so the app stays usable.
+struct NnoptShareGpu {
+    static bool& on() { static bool v = false; return v; }
+    const bool before = on();
+    explicit NnoptShareGpu(bool want = true) { on() = want || before; }
+    ~NnoptShareGpu() { on() = before; }
+};
+
 // ──────────────────────────────────────────────
 // Sync discipline (cppStandards rule SYNC-01).
 //
@@ -109,6 +120,26 @@ inline void nnopt_op_submit(cl_command_queue queue) {
     }();
     static int since_flush = 0;
     if (finish) { clFinish(queue); return; }
+    if (NnoptShareGpu::on()) {
+        // One op per piece on a slow GPU, up to 4 where they take a few milliseconds each.
+        using clock = std::chrono::steady_clock;
+        static cl_event previous = nullptr;
+        static clock::time_point last;
+        static int per_piece = 1, queued = 0;
+        if (++queued < per_piece) return;
+        queued = 0;
+        cl_event mark = nullptr;
+        if (clEnqueueMarkerWithWaitList(queue, 0, nullptr, &mark) != CL_SUCCESS) mark = nullptr;
+        clFlush(queue);
+        if (previous) { clWaitForEvents(1, &previous); clReleaseEvent(previous); }
+        previous = mark;
+        const auto now = clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+        if (ms > 60) per_piece = 1;
+        else if (ms < 16 && per_piece < 4) per_piece *= 2;
+        return;
+    }
     if (++since_flush >= 8) { since_flush = 0; clFlush(queue); }
 }
 #ifdef NNOPT_DEBUG

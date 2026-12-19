@@ -293,7 +293,7 @@ extern "C" cl_mem op_lfm2_full_attention_block(OpenCLContext& cl_ctx,
             !set_arg_local(flash_prefill_k,9,sizeof(int),&head_dim,"head_dim") ||
             !set_arg_local(flash_prefill_k,10,sizeof(int),&start_pos,"start_pos") ||
             !set_arg_local(flash_prefill_k,11,sizeof(float),&scale,"scale") ||
-            !lfm2_kernel1_lws(queue, flash_prefill_k, fa_global, fa_local, "lfm2_flash_attn_prefill")) {
+            !lfm2_kernel1_lws(queue, flash_prefill_k, fa_global, fa_local, "lfm2_flash_attn_prefill", (size_t)k_rows)) {
             clReleaseMemObject(norm1); clReleaseMemObject(q_norm); clReleaseMemObject(out_heads); clReleaseMemObject(attn_seq); clReleaseMemObject(proj); return nullptr;
         }
     }

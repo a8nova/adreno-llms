@@ -124,6 +124,7 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
                                        const std::vector<int32_t>& input_ids,
                                        int start_pos) {
     NNOPT_CHECKPOINT("model_forward_graph entry (graph-mode backbone)");
+    NnoptShareGpu share(input_ids.size() > 1);
     const bool is_decode = (start_pos > 0);
     if (is_decode) { lfm2_pool_reclaim(); lfm2_pool_set_active(true); }
     else           { lfm2_pool_set_active(false); }
@@ -396,6 +397,7 @@ cl_mem model_forward_graph_logits_buf(OpenCLContext& cl_ctx,
                                       Weights& weights,
                                       const std::vector<int32_t>& input_ids,
                                       int start_pos) {
+    NnoptShareGpu share(input_ids.size() > 1);
     const bool is_decode_g = (start_pos > 0);
     if (is_decode_g) { lfm2_pool_reclaim(); lfm2_pool_set_active(true); }
     else             { lfm2_pool_set_active(false); }

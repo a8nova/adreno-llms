@@ -36,7 +36,7 @@ void siglip_flash_attn_prefill_img(
     const int head_dim,
     const float scale) {
     const int num_q_tiles = (q_rows + SFA_BQ - 1) / SFA_BQ;
-    const int gid = get_group_id(0);
+    const int gid = (int)(get_global_id(0) / 64);  // the group, also with a global offset
     const int qh = gid / num_q_tiles;
     const int qt = gid % num_q_tiles;
     const int lid = get_local_id(0);
