@@ -134,6 +134,11 @@ bool pytorch_linear(cl_command_queue queue,
                     int M, int N, int K,
                     cl_mem x, cl_mem W, cl_mem out);
 
+// Reading a prompt is seconds of GPU work, and the GPU also draws the screen, which it can only do
+// between two pieces of submitted work. Called four times per layer while a prompt is read, it hands over
+// the work queued so far and leaves at most one piece waiting behind the running one.
+void nnopt_hand_over_prompt(cl_command_queue queue, int prompt_rows);
+
 // GPU argmax for fp16 logits (size N). Writes one int32 to out_idx[0].
 // Greedy-sampler fast path: avoids ~200 KB D2H per decode step.
 bool argmax_fp16_dispatch(cl_command_queue queue, int N, cl_mem logits, cl_mem out_idx);

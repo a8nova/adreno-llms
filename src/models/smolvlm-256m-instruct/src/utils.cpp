@@ -2196,6 +2196,16 @@ static bool gemv_m1_fp16_dispatch_internal(cl_command_queue queue,
 }
 #endif
 
+void nnopt_hand_over_prompt(cl_command_queue queue, int prompt_rows) {
+    if (prompt_rows <= 1) return;
+    static cl_event previous = nullptr;
+    cl_event mark = nullptr;
+    if (clEnqueueMarkerWithWaitList(queue, 0, nullptr, &mark) != CL_SUCCESS) mark = nullptr;
+    clFlush(queue);
+    if (previous) { clWaitForEvents(1, &previous); clReleaseEvent(previous); }
+    previous = mark;
+}
+
 bool pytorch_linear(cl_command_queue queue,
                     int M, int N, int K,
                     cl_mem x, cl_mem W, cl_mem out) {
