@@ -598,6 +598,7 @@ std::vector<float> model_forward_graph(OpenCLContext& cl_ctx,
         x = tmp;
         tmp = nullptr;
         if (flush_layers && (seq_len > 1 || i % 2 == 1)) clFlush(queue);
+        nnopt_hand_over_prompt(queue, seq_len);
 
         NNOPT_LAYER_CHECK(layer_name, queue, x, (size_t)seq_len * (size_t)hidden);
 

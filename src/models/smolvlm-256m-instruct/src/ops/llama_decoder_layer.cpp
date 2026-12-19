@@ -143,6 +143,7 @@ extern "C" cl_mem op_LlamaDecoderLayer(OpenCLContext& cl_ctx,
   NNOPT_PROFILE_END(queue, "23_self_attn");
   if (norm1) clReleaseMemObject(norm1);
   if (!attn_out) return nullptr;
+  nnopt_hand_over_prompt(queue, rows);
 
   // R6.5 (reverted): the rmsnorm_post + residual_add + gate_up fusion saves
   // 1 dispatch per layer (~655 µs of rmsnorm_post) but regressed gate_up from

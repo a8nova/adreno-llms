@@ -798,6 +798,7 @@ extern "C" cl_mem op_LlamaSdpaAttention(OpenCLContext& cl_ctx,
     }
   }
   NNOPT_PROFILE_END(queue, "23d_attn_scores");
+  nnopt_hand_over_prompt(queue, seq_q);
 
   // softmax
   NNOPT_PROFILE_BEGIN(queue, "23e_attn_softmax");
@@ -901,6 +902,7 @@ extern "C" cl_mem op_LlamaSdpaAttention(OpenCLContext& cl_ctx,
     }
   }
   NNOPT_PROFILE_END(queue, "23f_attn_out");
+  nnopt_hand_over_prompt(queue, seq_q);
 
   // reshape ctx_q [seq, heads, head_dim] -> [seq, hidden]
   // Layout is already contiguous with head_dim fastest, then head, then seq. That matches [seq, hidden] row-major.
