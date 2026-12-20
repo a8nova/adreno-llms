@@ -81,12 +81,12 @@ void gemv_m1_k1024_no4_img_int8(
 
 // --- K=1024, image int8 W, 8 outputs per WG. WG=64. ---
 // Mirrors fp16 no8_img: doubles per-thread arithmetic density vs no4 to give
-// the texture engine more in-flight reads to hide latency. Same x-as-constant
-// trick as the fp16 path.
+// the texture engine more in-flight reads to hide latency. x stays __global, see
+// gemv_m1_k1024_no8_img in gemv_m1_image.cl.
 __kernel
 __attribute__((reqd_work_group_size(64, 1, 1)))
 void gemv_m1_k1024_no8_img_int8(
-    __constant half* x __attribute__((max_constant_size(2048))),
+    __global const half* x,
     __read_only image2d_t W_img,
     __global const half* scales,
     __global half* out,
