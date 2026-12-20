@@ -79,14 +79,13 @@ void gemv_m1_k1024_no4_img(
 // Required because K=1024 no4_img stalls at ~60% of texture ceiling (vs
 // K=4608 no4_img at 85%) — the difference is exactly per-thread work count.
 //
-// x is promoted to __constant memory (1024 fp16 = 2048 B, well under the
-// per-kernel constant cache budget). Each K-iteration reads the same x vec4
-// across all 64 lanes — exactly the "uniform broadcast" pattern the constant
-// cache is designed for.
+// x must stay __global. It was __constant with max_constant_size(2048), and on
+// Adreno 830 and 840 (Galaxy S25, S26) every reply was nonsense, unless we waited
+// for the step that writes x. Reading x as __global is as fast.
 __kernel
 __attribute__((reqd_work_group_size(64, 1, 1)))
 void gemv_m1_k1024_no8_img(
-    __constant half* x __attribute__((max_constant_size(2048))),
+    __global const half* x,
     __read_only image2d_t W_img,
     __global half* out,
     const int N) {
@@ -94,7 +93,7 @@ void gemv_m1_k1024_no8_img(
   const int tid    = (int)get_local_id(0);
   if (n_base >= N) return;
 
-  __constant const half* xh = (__constant const half*)x;
+  __global const half* xh = (__global const half*)x;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
   float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
 
