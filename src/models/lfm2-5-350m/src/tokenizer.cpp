@@ -9,12 +9,14 @@
 // emits a step type not handled here.
 
 #include "tokenizer.h"
+#include "unicode_ranges.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <queue>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -300,6 +302,20 @@ static std::string apply_decoder_chain(const std::string& concatenated) {
     return s;
 }
 
+template <size_t N>
+static bool in_ranges(const uint32_t (&r)[N][2], uint32_t c) {
+    size_t lo = 0, hi = N;
+    while (lo < hi) { const size_t m = (lo + hi) / 2; if (r[m][1] < c) lo = m + 1; else hi = m; }
+    return lo < N && r[lo][0] <= c;
+}
+static bool is_letter(uint32_t c) { return c < 0x80 ? (c | 32) >= 'a' && (c | 32) <= 'z' : in_ranges(kLetters, c); }
+static bool is_number(uint32_t c) { return c < 0x80 ? c >= '0' && c <= '9' : in_ranges(kNumbers, c); }
+static bool is_space(uint32_t c) {
+    return c == ' ' || (c >= 0x09 && c <= 0x0D) || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+           c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+static uint64_t pair_key(int32_t a, int32_t b) { return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b); }
+
 }  // namespace
 
 bool Tokenizer::load(const std::string& vocab_path) {
@@ -330,7 +346,8 @@ bool Tokenizer::load(const std::string& vocab_path) {
     }
 
     merges_.clear();
-    merges_.reserve(merges_count);
+    std::vector<std::pair<std::string, std::string>> rules;
+    rules.reserve(merges_count);
     for (uint32_t k = 0; k < merges_count; k++) {
         uint32_t a_len = 0, b_len = 0;
         if (!read_u32_le(in, a_len)) return false;
@@ -339,8 +356,9 @@ bool Tokenizer::load(const std::string& vocab_path) {
         if (!read_u32_le(in, b_len)) return false;
         std::string b(b_len, '\0');
         if (b_len > 0) { in.read(&b[0], b_len); if (!in) return false; }
-        merges_.emplace_back(std::move(a), std::move(b));
+        rules.emplace_back(std::move(a), std::move(b));
     }
+    set_merges(rules);
 
     bos_id_ = 2;
     eos_id_ = 2;
@@ -348,11 +366,117 @@ bool Tokenizer::load(const std::string& vocab_path) {
     return true;
 }
 
-// Greedy longest-prefix tokenization. This is intentionally simple — it works
-// well enough for the convergence loop's text-prompt mode in many models, but
-// will diverge from HuggingFace's BPE / SentencePiece / WordPiece tokenizers
-// on edge cases. Iterate on this method as the model family requires; the
-// reference signal is reference/reference_tokens.json::input_ids.
+// Turns the merge rules (token text) into a lookup by id pair. Without rules, or if one of them does not
+// fit the vocabulary, merges_ stays empty and encode() falls back to the longest match.
+void Tokenizer::set_merges(const std::vector<std::pair<std::string, std::string>>& rules) {
+    merges_.clear();
+    if (rules.empty()) return;
+    const auto& b2u = bytelevel_byte_to_unicode();
+    for (int b = 0; b < 256; b++) {
+        auto it = token_to_id_.find(codepoints_to_utf8({b2u[b]}));
+        if (it == token_to_id_.end()) return;
+        byte_id_[b] = it->second;
+    }
+    merges_.reserve(rules.size());
+    for (size_t k = 0; k < rules.size(); k++) {
+        const auto a = token_to_id_.find(rules[k].first), b = token_to_id_.find(rules[k].second);
+        const auto ab = token_to_id_.find(rules[k].first + rules[k].second);
+        if (a == token_to_id_.end() || b == token_to_id_.end() || ab == token_to_id_.end()) { merges_.clear(); return; }
+        merges_.emplace(pair_key(a->second, b->second), Merge{static_cast<int32_t>(k), ab->second});
+    }
+    // Added tokens: found in the text before anything else. All have the form <|name|>, except these.
+    specials_.clear();
+    for (size_t id = 0; id < id_to_token_.size(); id++) {
+        const std::string& s = id_to_token_[id];
+        const bool named = s.size() > 4 && s.compare(0, 2, "<|") == 0 && s.compare(s.size() - 2, 2, "|>") == 0;
+        if ((named && s != "<|reserved_4|>" && s != "<|reserved_5|>") || s == "<image>" || s == "Mathias" || s == "python")
+            specials_.push_back({s, static_cast<int32_t>(id)});
+    }
+    specials_.push_back({"<think>", 64400});   // not in the vocabulary part of the file
+    specials_.push_back({"</think>", 64401});
+}
+
+// One piece of the pre-tokenizer: start from its bytes and apply the merge with the lowest rank (the
+// leftmost one if there are several) until none fits.
+void Tokenizer::encode_piece(const char* s, size_t n, std::vector<int32_t>& out) const {
+    struct Sym { int32_t id; int prev, next; };
+    struct Cand { int32_t rank; int pos; int32_t left, right, id; };
+    auto later = [](const Cand& a, const Cand& b) { return a.rank != b.rank ? a.rank > b.rank : a.pos > b.pos; };
+    std::priority_queue<Cand, std::vector<Cand>, decltype(later)> q(later);
+    std::vector<Sym> sym(n);
+    for (size_t i = 0; i < n; i++)
+        sym[i] = {byte_id_[static_cast<unsigned char>(s[i])], static_cast<int>(i) - 1, i + 1 < n ? static_cast<int>(i) + 1 : -1};
+    auto offer = [&](int l) {
+        if (l < 0 || sym[l].next < 0) return;
+        const int32_t a = sym[l].id, b = sym[sym[l].next].id;
+        auto it = merges_.find(pair_key(a, b));
+        if (it != merges_.end()) q.push({it->second.rank, l, a, b, it->second.id});
+    };
+    for (size_t i = 0; i + 1 < n; i++) offer(static_cast<int>(i));
+    while (!q.empty()) {
+        const Cand c = q.top(); q.pop();
+        Sym& l = sym[c.pos];
+        if (l.id != c.left || l.next < 0 || sym[l.next].id != c.right) continue;  // already merged away
+        Sym& r = sym[l.next];
+        r.id = -1;
+        l.id = c.id; l.next = r.next;
+        if (l.next >= 0) sym[l.next].prev = c.pos;
+        offer(l.prev);
+        offer(c.pos);
+    }
+    for (int i = n ? 0 : -1; i >= 0; i = sym[i].next) out.push_back(sym[i].id);
+}
+
+// The pre-tokenizer of tokenizer.json, then the merges on every piece:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+void Tokenizer::encode_plain(const std::string& t, std::vector<int32_t>& out) const {
+    enum : uint8_t { OTHER, LETTER, NUMBER, SPACE, NEWLINE };
+    std::vector<uint32_t> cp, at;
+    std::vector<uint8_t> k;
+    cp.reserve(t.size()); at.reserve(t.size() + 1); k.reserve(t.size());
+    for (size_t i = 0; i < t.size();) {
+        const unsigned char c = t[i];
+        size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+        uint32_t u = len == 1 ? c : c & (0x7F >> len);
+        if (i + len > t.size()) len = 1, u = 0xFFFD;
+        for (size_t j = 1; j < len; j++) u = (u << 6) | (static_cast<unsigned char>(t[i + j]) & 0x3F);
+        if (len == 1 && c >= 0x80) u = 0xFFFD;
+        cp.push_back(u); at.push_back(static_cast<uint32_t>(i)); k.push_back(
+            u == '\n' || u == '\r' ? NEWLINE : is_space(u) ? SPACE : is_letter(u) ? LETTER : is_number(u) ? NUMBER : OTHER);
+        i += len;
+    }
+    at.push_back(static_cast<uint32_t>(t.size()));
+    const size_t N = cp.size();
+    auto low = [&](size_t i) -> uint32_t { return i >= N ? 0 : cp[i] == 0x17F ? 's' : cp[i] < 0x80 ? cp[i] | 32 : 0; };
+    for (size_t p = 0, e; p < N; p = e) {
+        e = p;
+        if (cp[p] == '\'') {
+            const uint32_t a = low(p + 1), b = low(p + 2);
+            if (a == 's' || a == 't' || a == 'm' || a == 'd') e = p + 2;
+            else if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) e = p + 3;
+        }
+        if (e == p) {
+            size_t q = p;
+            if ((k[p] == OTHER || k[p] == SPACE) && p + 1 < N && k[p + 1] == LETTER) q++;
+            if (k[q] == LETTER) { for (e = q; e < N && k[e] == LETTER;) e++; }
+        }
+        if (e == p && k[p] == NUMBER) while (e < N && e < p + 3 && k[e] == NUMBER) e++;
+        if (e == p) {
+            size_t q = p + (cp[p] == ' ' && p + 1 < N && k[p + 1] == OTHER);
+            if (k[q] == OTHER) {
+                for (e = q; e < N && k[e] == OTHER;) e++;
+                while (e < N && k[e] == NEWLINE) e++;
+            }
+        }
+        if (e == p) {  // white space: up to its last line break, else leave one for the next word
+            size_t end = p, nl = p;
+            for (; end < N && (k[end] == SPACE || k[end] == NEWLINE); end++) if (k[end] == NEWLINE) nl = end + 1;
+            e = nl > p ? nl : end == N || end == p + 1 ? end : end - 1;
+        }
+        encode_piece(t.data() + at[p], at[e] - at[p], out);
+    }
+}
+
 std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) const {
     // LFM2.5 tokenizer has add_prefix_space=true and a TemplateProcessing
     // post-processor that prepends <|startoftext|> (id=1) to single sequences.
@@ -363,14 +487,31 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
     // single BOS up front as a raw id, and role text follows a special token
     // (<|im_start|>) with no leading space — so a per-segment prefix space here
     // would inject spurious Ġ tokens into the template.
-    std::string with_prefix_space = add_bos ? (" " + text) : text;
-    const std::string encoded = bytelevel_encode_bytes(with_prefix_space);
+    const std::string t = add_bos ? (" " + text) : text;
     std::vector<int32_t> out;
-    out.reserve(encoded.size() + 1);
     if (add_bos) out.push_back(1);  // <|startoftext|> BOS
+    if (merges_.empty()) { encode_longest_match(t, out); return out; }
+    size_t done = 0;
+    for (size_t i = 0; i < t.size();) {
+        const Special* hit = nullptr;
+        if (t[i] == '<' || t[i] == 'M' || t[i] == 'p')
+            for (const auto& s : specials_)
+                if (t.compare(i, s.text.size(), s.text) == 0 && (!hit || s.text.size() > hit->text.size())) hit = &s;
+        if (!hit) { i++; continue; }
+        encode_plain(t.substr(done, i - done), out);
+        out.push_back(hit->id);
+        i = done = i + hit->text.size();
+    }
+    encode_plain(t.substr(done), out);
+    return out;
+}
+
+// Greedy longest match, only for a vocabulary file without merge rules. It splits some words differently
+// from the tokenizer the model was trained with ("Dam|e" instead of "D|ame").
+void Tokenizer::encode_longest_match(const std::string& text, std::vector<int32_t>& out) const {
+    const std::string encoded = bytelevel_encode_bytes(text);
     size_t i = 0;
     while (i < encoded.size()) {
-        // Greedy longest match against vocab.
         size_t best_len = 0;
         int32_t best_id = -1;
         for (size_t span = std::min<size_t>(encoded.size() - i, 32); span >= 1; span--) {
@@ -381,17 +522,10 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
                 break;
             }
         }
-        if (best_id < 0) {
-            // Unknown byte — emit no token and advance one byte. Agent should
-            // extend this with the family-appropriate fallback (ByteFallback,
-            // <unk>, byte-pair merges, etc.) for production correctness.
-            i++;
-            continue;
-        }
+        if (best_id < 0) { i++; continue; }  // unknown byte: no token
         out.push_back(best_id);
         i += best_len;
     }
-    return out;
 }
 
 std::string Tokenizer::decode(const std::vector<int32_t>& token_ids) const {
