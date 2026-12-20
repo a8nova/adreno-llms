@@ -34,8 +34,18 @@ private:
     // Parsed vocab: index = token id, value = raw UTF-8 bytes for that token.
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> token_to_id_;
-    // BPE merges (a, b) → ab. Order matters; first match in this list wins.
-    std::vector<std::pair<std::string, std::string>> merges_;
+    // BPE merges, (left id, right id) → rank and merged id. The lowest rank is applied first.
+    // Empty if the vocabulary file has no merge rules.
+    struct Merge { int32_t rank, id; };
+    std::unordered_map<uint64_t, Merge> merges_;
+    int32_t byte_id_[256] = {};
+    struct Special { std::string text; int32_t id; };
+    std::vector<Special> specials_;
+
+    void set_merges(const std::vector<std::pair<std::string, std::string>>& rules);
+    void encode_piece(const char* s, size_t n, std::vector<int32_t>& out) const;
+    void encode_plain(const std::string& t, std::vector<int32_t>& out) const;
+    void encode_longest_match(const std::string& t, std::vector<int32_t>& out) const;
 
     int32_t bos_id_ = -1;
     int32_t eos_id_ = -1;
