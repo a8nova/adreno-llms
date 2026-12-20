@@ -316,6 +316,53 @@ static bool is_space(uint32_t c) {
 }
 static uint64_t pair_key(int32_t a, int32_t b) { return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b); }
 
+// Merge rules of a tokenizer.json: "merges": [["a", "b"], ...]. Empty if the file is missing, is not in this
+// form, or does not have exactly the number of rules of the LFM2.5 tokenizer.
+static std::vector<std::pair<std::string, std::string>> merges_from_json(const std::string& path) {
+    constexpr size_t kRules = 63683;
+    std::vector<std::pair<std::string, std::string>> rules;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return rules;
+    const std::streamoff bytes = in.tellg();
+    if (bytes <= 0 || bytes > (32 << 20)) return rules;
+    std::string j(static_cast<size_t>(bytes), '\0');
+    in.seekg(0);
+    if (!in.read(&j[0], bytes)) return rules;
+    size_t p = 0;
+    auto next = [&]() -> char {  // the next character that is not white space
+        while (p < j.size() && (j[p] == ' ' || j[p] == '\n' || j[p] == '\r' || j[p] == '\t')) p++;
+        return p < j.size() ? j[p] : '\0';
+    };
+    auto take = [&](char c) { if (next() != c) return false; p++; return true; };
+    auto text = [&](std::string& s) {
+        if (!take('"')) return false;
+        while (p < j.size() && j[p] != '"') {
+            if (j[p] != '\\') { s.push_back(j[p++]); continue; }
+            if (p + 1 >= j.size()) return false;
+            const char e = j[p + 1];
+            if (e != '"' && e != '\\' && e != '/') return false;  // the only ones in this file
+            s.push_back(e); p += 2;
+        }
+        return p++ < j.size();
+    };
+    // "merges" is also a word of the vocabulary, there it is followed by a number.
+    static const std::string key = "\"merges\"";
+    bool found = false;
+    for (size_t at = 0; !found && (at = j.find(key, at)) != std::string::npos; at += key.size()) {
+        p = at + key.size();
+        found = take(':') && take('[');
+    }
+    if (!found) return rules;
+    rules.reserve(kRules);
+    do {
+        std::string a, b;
+        if (!take('[') || !text(a) || !take(',') || !text(b) || !take(']')) return {};
+        rules.emplace_back(std::move(a), std::move(b));
+    } while (take(','));
+    if (!take(']') || rules.size() != kRules) rules.clear();
+    return rules;
+}
+
 }  // namespace
 
 bool Tokenizer::load(const std::string& vocab_path) {
@@ -357,6 +404,10 @@ bool Tokenizer::load(const std::string& vocab_path) {
         std::string b(b_len, '\0');
         if (b_len > 0) { in.read(&b[0], b_len); if (!in) return false; }
         rules.emplace_back(std::move(a), std::move(b));
+    }
+    if (rules.empty()) {  // the 350M file has none, its tokenizer.json next to it does
+        const size_t slash = vocab_path.find_last_of('/');
+        rules = merges_from_json((slash == std::string::npos ? "" : vocab_path.substr(0, slash + 1)) + "tokenizer.json");
     }
     set_merges(rules);
 
@@ -506,7 +557,7 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
     return out;
 }
 
-// Greedy longest match, only for a vocabulary file without merge rules. It splits some words differently
+// Greedy longest match, only when there are no merge rules. It splits some words differently
 // from the tokenizer the model was trained with ("Dam|e" instead of "D|ame").
 void Tokenizer::encode_longest_match(const std::string& text, std::vector<int32_t>& out) const {
     const std::string encoded = bytelevel_encode_bytes(text);

@@ -35,7 +35,7 @@ private:
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> token_to_id_;
     // BPE merges, (left id, right id) → rank and merged id. The lowest rank is applied first.
-    // Empty if the vocabulary file has no merge rules.
+    // Empty if neither the vocabulary file nor tokenizer.json has the merge rules.
     struct Merge { int32_t rank, id; };
     std::unordered_map<uint64_t, Merge> merges_;
     int32_t byte_id_[256] = {};
