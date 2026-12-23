@@ -4,6 +4,7 @@
 // HuggingFace decoder steps. Add cases below if a step type isn't handled.
 
 #include "tokenizer.h"
+#include "special_tokens.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -257,6 +258,16 @@ bool Tokenizer::load(const std::string& vocab_path) {
         if (b_len > 0) { in.read(&b[0], b_len); if (!in) return false; }
         merges_.emplace_back(std::move(a), std::move(b));
     }
+    // tokenizer_vocab.bin has no merge rules. The tokenizer.json next to it, which the app has always
+    // downloaded with the model, has them. Without it, text is split by the longest match as before.
+    constexpr size_t kRules = 100000;
+    const size_t slash = vocab_path.find_last_of('/');
+    const auto rules = merges_.empty()
+        ? bpe::merges_from_json((slash == std::string::npos ? "" : vocab_path.substr(0, slash + 1)) + "tokenizer.json", kRules)
+        : merges_;
+    auto enc = std::make_shared<bpe::Encoder>();
+    bpe_ = enc->build(token_to_id_, rules, kSpecialTokens, sizeof(kSpecialTokens) / sizeof(kSpecialTokens[0]),
+                      bpe::Split::kDigits3) ? enc : nullptr;
 
     bos_id_ = 0;
     eos_id_ = 0;
@@ -377,6 +388,7 @@ static std::string apply_bytelevel_encode(const std::string& text) {
 std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
     std::vector<int32_t> out;
     out.reserve(text.size());
+    if (bpe_) { bpe_->encode(text, out); return out; }
     // Apply ByteLevel pre-encoding (GPT-2/Granite/tiktoken family) OR
     // SentencePiece preprocessing (Llama/Mistral family) — chosen by which
     // decoder step is in the chain. Without the matching pre-encode, vocab
