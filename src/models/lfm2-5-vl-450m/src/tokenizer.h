@@ -9,10 +9,13 @@
 // (Build gate enforces this, same rule as NN layer code).
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace bpe { class Encoder; }
 
 class Tokenizer {
 public:
@@ -51,8 +54,7 @@ public:
     //                  <|im_start|>user\n{msg}<|im_end|>\n
     //                  <|im_start|>assistant\n{msg}<|im_end|>\n ...
     //                  <|im_start|>assistant\n      (generation prompt)
-    // Content goes through the SAME ByteLevel path encode_with_image uses --
-    // the public encode() is the simple greedy tokenizer and diverges from HF.
+    // Text is split with the merge rules (encode_text), as Hugging Face does.
     // image_msg >= 0: image_block (from encode_image_block) opens that message.
     std::vector<int32_t> encode_chat(const std::vector<ChatMsg>& msgs,
                                      bool add_generation_prompt,
@@ -83,6 +85,10 @@ private:
     std::unordered_map<std::string, int32_t> token_to_id_;
     // BPE merges (a, b) → ab. Order matters; first match in this list wins.
     std::vector<std::pair<std::string, std::string>> merges_;
+    // The merge rules by id, as Hugging Face applies them. Null if there are none, then text is split by
+    // the longest match, which cuts many words differently from the tokenizer the model learned with.
+    std::shared_ptr<bpe::Encoder> bpe_;
+    std::vector<int32_t> encode_text(const std::string& text) const;
 
     int32_t bos_id_ = -1;
     int32_t eos_id_ = -1;
