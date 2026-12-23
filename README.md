@@ -1,7 +1,9 @@
 # adreno-llms 📱⚡ Lightning-fast inference on Qualcomm Adreno 6xx GPUs
-> Autonomous kernel generation for Android embedded targets. Built by **[NNOpt](https://nnopt.dev)** — visit [nnopt.dev](https://nnopt.dev) for early access.
+> Autonomous kernel generation for Android embedded targets. Built by **[NNOpt](https://nnopt.dev)**. Anyone can try it at [nnopt.dev](https://nnopt.dev).
 
 ### **📲 Try it now:** [Edgi on Google Play](https://play.google.com/store/apps/details?id=com.edgi.app&utm_source=adreno_llms_readme&utm_medium=github&utm_campaign=try_it_now): the full multimodal stack in one app, running fully on-device.
+
+> **Not only Adreno.** The kernels started on Adreno 6xx, and the engine now also runs on Mali phones such as the Galaxy A16. Galaxy A16 4G (Mali-G57 MC2), the engine shipped in Edgi 1.0.13: LFM2.5-230M Q4 decodes at **34 tok/s** and answers a 111-token prompt in **1.9 to 2.5 s**; Bonsai-1.7B Q1_0 decodes at **about 22 tok/s**. Other Mali phones, LFM2.5-230M Q4 decode: Galaxy A06 (Mali-G52 MC2) 19.8 tok/s, Galaxy A35 (Mali-G68 MP5) 23.3 tok/s, Pixel 7 (Mali-G710) 38.4 tok/s. Edgi is also tested on Xclipse (Galaxy A55, Galaxy S24 Exynos) and PowerVR (Galaxy A03s, Pixel 10) phones.
 
 
 https://github.com/user-attachments/assets/c5723e58-6bc7-4fbc-921b-59388e26f2c9
@@ -193,7 +195,8 @@ Or run `--quant fp16` (the default — no extra files) and generate the quantize
 - **Verified:** Motorola Razr 2020, Adreno 620, Snapdragon 765G, Android 11+. Also tested on Samsung Galaxy Tab A9+ (Adreno 619 v2, Snapdragon 695) — see LFM2's BENCHMARK.md for cross-device numbers.
 - **Should work:** any arm64-v8a Android device with Adreno 6xx-class GPU (610, 612, 618, 619, 620, 630, 640, 650, 660, 680, 690, 695). Performance characteristics vary — the kernels are tuned around 768-thread Adreno 6xx wave behavior.
 - **Probably works (untested):** Adreno 7xx flagships should run; numbers will be higher but kernels aren't tuned for them.
-- **Won't hit these numbers:** Mali, PowerVR, Apple GPUs. The OpenCL code will run but the optimizations won't transfer.
+- **Mali:** runs, with Mali-specific paths for the chat models (see the "Not only Adreno" note at the top for measured numbers on the Galaxy A16, A06, A35 and Pixel 7).
+- **PowerVR, Xclipse:** run in Edgi, without kernels tuned for them. Apple GPUs are not a target.
 
 ## 🔧 Prerequisites
 
