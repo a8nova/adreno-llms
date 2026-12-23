@@ -9,6 +9,7 @@
 // emits a step type not handled here.
 
 #include "tokenizer.h"
+#include "special_tokens.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -322,6 +323,9 @@ bool Tokenizer::load(const std::string& vocab_path) {
         if (b_len > 0) { in.read(&b[0], b_len); if (!in) return false; }
         merges_.emplace_back(std::move(a), std::move(b));
     }
+    auto enc = std::make_shared<bpe::Encoder>();
+    bpe_ = enc->build(token_to_id_, merges_, kSpecialTokens, sizeof(kSpecialTokens) / sizeof(kSpecialTokens[0]),
+                      bpe::Split::kDigits1) ? enc : nullptr;
 
     bos_id_ = 151643;
     eos_id_ = 151643;
@@ -335,6 +339,8 @@ bool Tokenizer::load(const std::string& vocab_path) {
 // on edge cases. Iterate on this method as the model family requires; the
 // reference signal is reference/reference_tokens.json::input_ids.
 std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
+    // Hugging Face also puts the text in Unicode NFC form first. Text typed on a phone already is.
+    if (bpe_) { std::vector<int32_t> out; bpe_->encode(text, out); return out; }
     // Apply ByteLevel encoding so raw spaces (0x20) become "Ġ" (U+0120),
     // matching how the vocab tokens were stored. Without this, naive
     // greedy match on raw input drops spaces and word-boundary tokens
