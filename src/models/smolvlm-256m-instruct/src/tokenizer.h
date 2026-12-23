@@ -9,10 +9,13 @@
 // (Build gate enforces this, same rule as NN layer code).
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace bpe { class Encoder; }
 
 class Tokenizer {
 public:
@@ -49,6 +52,10 @@ private:
     std::unordered_map<std::string, int32_t> token_to_id_;
     // BPE merges (a, b) → ab. Order matters; first match in this list wins.
     std::vector<std::pair<std::string, std::string>> merges_;
+    // The merge rules by id, as Hugging Face applies them. Null if they do not fit the vocabulary, then
+    // encode() takes the longest match, which splits many words differently from the tokenizer the
+    // model learned with.
+    std::shared_ptr<bpe::Encoder> bpe_;
 
     int32_t bos_id_ = -1;
     int32_t eos_id_ = -1;

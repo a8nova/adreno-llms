@@ -6,6 +6,7 @@
 
 #include "tokenizer.h"
 #include "model_config.h"
+#include "special_tokens.h"
 
 #include <algorithm>
 #include <array>
@@ -319,6 +320,9 @@ bool Tokenizer::load(const std::string& vocab_path) {
         if (b_len > 0) { in.read(&b[0], b_len); if (!in) return false; }
         merges_.emplace_back(std::move(a), std::move(b));
     }
+    auto enc = std::make_shared<bpe::Encoder>();
+    bpe_ = enc->build(token_to_id_, merges_, kSpecialTokens, sizeof(kSpecialTokens) / sizeof(kSpecialTokens[0]),
+                      bpe::Split::kGpt2Digits) ? enc : nullptr;
 
     bos_id_ = 0;
     eos_id_ = 0;
@@ -381,6 +385,7 @@ static bool bytelevel_active_inner() {
 std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
     std::vector<int32_t> out;
     out.reserve(text.size());
+    if (bpe_) { bpe_->encode(text, out); return out; }
     // Apply SentencePiece-family preprocessing when the decoder chain
     // expects metaspace markers; OR HF-ByteLevel mapping when vocab is
     // stored with byte→codepoint encoding (Ġ, Ċ, …). Critical for GPT-2 /
@@ -457,9 +462,8 @@ std::vector<int32_t> Tokenizer::build_vlm_chat(const std::vector<ChatTurn>& turn
     for (size_t t = 0; t < turns.size(); ++t) {
         const std::string& text = turns[t].text;
         if (turns[t].role == 'A') {
-            append_encoded("Assistant:");
             // The model's own replies start with a space; a host may have trimmed it.
-            append_encoded(!text.empty() && text[0] == ' ' ? text : " " + text);
+            append_encoded("Assistant:" + (!text.empty() && text[0] == ' ' ? text : " " + text));
         } else if ((int)t == image_turn) {
             // Role+colon: ':' (no trailing space) for image, ': ' otherwise per chat template.
             append_encoded("User:");
@@ -469,8 +473,7 @@ std::vector<int32_t> Tokenizer::build_vlm_chat(const std::vector<ChatTurn>& turn
             out.push_back(FAKE_TOKEN_AROUND_IMAGE);
             append_encoded(text);
         } else {
-            append_encoded("User: ");
-            append_encoded(text);
+            append_encoded("User: " + text);  // one text: the space goes with the first word
         }
         out.push_back(END_OF_UTTERANCE);
         // HF chat template emits just a newline (token 198 = "Ċ") before
@@ -512,8 +515,7 @@ std::vector<int32_t> Tokenizer::build_vlm_followup_user_turn(const std::string& 
 
     out.push_back(END_OF_UTTERANCE);     // close prior assistant turn (KV is missing this)
     append_encoded("\n");
-    append_encoded("User: ");
-    append_encoded(user_text);
+    append_encoded("User: " + user_text);  // one text: the space goes with the first word
     out.push_back(END_OF_UTTERANCE);
     append_encoded("\n");
     append_encoded("Assistant:");
