@@ -10,6 +10,7 @@
 
 #include "tokenizer.h"
 #include "model_config.h"
+#include "special_tokens.h"
 
 #include <algorithm>
 #include <array>
@@ -264,6 +265,16 @@ bool Tokenizer::load(const std::string& vocab_path) {
         if (b_len > 0) { in.read(&b[0], b_len); if (!in) return false; }
         merges_.emplace_back(std::move(a), std::move(b));
     }
+    // tokenizer_vocab.bin has no merge rules. The tokenizer.json next to it, which the app has always
+    // downloaded with the model, has them. Without it, text is split by the longest match as before.
+    constexpr size_t kRules = 63683;
+    const size_t slash = vocab_path.find_last_of('/');
+    const auto rules = merges_.empty()
+        ? bpe::merges_from_json((slash == std::string::npos ? "" : vocab_path.substr(0, slash + 1)) + "tokenizer.json", kRules)
+        : merges_;
+    auto enc = std::make_shared<bpe::Encoder>();
+    bpe_ = enc->build(token_to_id_, rules, kSpecialTokens, sizeof(kSpecialTokens) / sizeof(kSpecialTokens[0]),
+                      bpe::Split::kDigits3) ? enc : nullptr;
 
     // Resolve the special ids from the vocab that was just loaded instead of
     // hardcoding them. These were all pinned to 2, which is <|endoftext|> --
@@ -326,6 +337,7 @@ static std::string sentencepiece_preprocess(const std::string& text) {
 std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
     std::vector<int32_t> out;
     out.reserve(text.size());
+    if (bpe_) { bpe_->encode(text, out); return out; }
     // Apply SentencePiece-family preprocessing when the decoder chain
     // expects "▁" markers — without this, prompt encode → decode loses
     // every space because the vocab stores "▁word", not "word".
@@ -483,6 +495,14 @@ static std::vector<int32_t> bytelevel_greedy_encode(
     return out;
 }
 
+// Text of the chat: with the merge rules when there are, else the longest match.
+std::vector<int32_t> Tokenizer::encode_text(const std::string& text) const {
+    if (!bpe_) return bytelevel_greedy_encode(text, token_to_id_);
+    std::vector<int32_t> out;
+    bpe_->encode(text, out);
+    return out;
+}
+
 std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMsg>& msgs,
                                             bool add_generation_prompt,
                                             int image_msg,
@@ -490,7 +510,7 @@ std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMsg>& msgs,
     const int32_t bos      = token_to_id("<|startoftext|>");
     const int32_t im_start = token_to_id("<|im_start|>");
     const int32_t im_end   = token_to_id("<|im_end|>");
-    const std::vector<int32_t> nl = bytelevel_greedy_encode("\n", token_to_id_);
+    const std::vector<int32_t> nl = encode_text("\n");
 
     std::vector<int32_t> out;
     if (bos >= 0) out.push_back(bos);
@@ -501,17 +521,19 @@ std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMsg>& msgs,
     for (size_t i = 0; i < msgs.size(); ++i) {
         const ChatMsg& m = msgs[i];
         if (im_start >= 0) out.push_back(im_start);
-        append(bytelevel_greedy_encode(role_name(m.role), token_to_id_));
-        append(nl);
-        if ((int)i == image_msg) append(image_block);
-        append(bytelevel_greedy_encode(m.content, token_to_id_));
+        if ((int)i == image_msg) {
+            append(encode_text(std::string(role_name(m.role)) + "\n"));
+            append(image_block);
+            append(encode_text(m.content));
+        } else {
+            append(encode_text(std::string(role_name(m.role)) + "\n" + m.content));  // one text, as in the template
+        }
         if (im_end >= 0) out.push_back(im_end);
         append(nl);
     }
     if (add_generation_prompt) {
         if (im_start >= 0) out.push_back(im_start);
-        append(bytelevel_greedy_encode("assistant", token_to_id_));
-        append(nl);
+        append(encode_text("assistant\n"));
     }
     return out;
 }
