@@ -1,5 +1,5 @@
 # adreno-llms 📱⚡ Lightning-fast inference on Qualcomm Adreno 6xx GPUs
-> Autonomous kernel generation for Android embedded targets. Built by **[NNOpt](https://nnopt.dev)** — visit [nnopt.dev](https://nnopt.dev) for early access.
+> Autonomous kernel generation for Android embedded targets. Built by **[NNOpt](https://nnopt.dev)**. Anyone can try it at [nnopt.dev](https://nnopt.dev).
 
 ### **📲 Try it now:** [Edgi on Google Play](https://play.google.com/store/apps/details?id=com.edgi.app&utm_source=adreno_llms_readme&utm_medium=github&utm_campaign=try_it_now): the full multimodal stack in one app, running fully on-device.
 
