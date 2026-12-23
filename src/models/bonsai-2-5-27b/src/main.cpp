@@ -1444,17 +1444,62 @@ static int reply_room() {
     const char * e = getenv("BONSAI_REPLY_ROOM");
     return std::min({S.n_gen, e ? std::max(64, atoi(e)) : 2048, B.ctx / 2});
 }
+// the transcript form of a turn and its length in tokens
+static std::string turn_text(const std::pair<char, std::string> & t) {
+    return std::string("<|im_start|>") + (t.first == 'A' ? "assistant" : "user") + "\n" + t.second + "<|im_end|>\n";
+}
+// drop a cut UTF-8 sequence at either end (a token boundary can fall inside a character)
+static std::string utf8_clean_ends(std::string s) {
+    size_t a = 0;
+    while (a < s.size() && a < 4 && ((unsigned char)s[a] & 0xC0) == 0x80) ++a;
+    s.erase(0, a);
+    size_t i = s.size(), back = 0;
+    while (i > 0 && back < 4 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) { --i; ++back; }
+    if (i > 0) {
+        const unsigned char c = (unsigned char)s[i - 1];
+        const size_t need = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (need != back) s.erase(c >= 0xC0 ? i - 1 : i);
+    }
+    return s;
+}
+// `text` in at most `max_tokens` tokens: its start and its end, with "[...]" where the middle was left out
+static std::string shorten(Tokenizer & tok, const std::string & text, int max_tokens) {
+    const std::vector<int> ids = tok.encode(text);
+    if ((int)ids.size() <= max_tokens) return text;
+    const int body = std::max(0, max_tokens - 8);    // room for the marker and re-tokenizing at the cuts
+    const int tail = body / 4, head = body - tail;
+    std::string h, t;
+    for (int i = 0; i < head; ++i) h += tok.piece(ids[i]);
+    for (int i = (int)ids.size() - tail; i < (int)ids.size(); ++i) t += tok.piece(ids[i]);
+    return trim(utf8_clean_ends(h)) + "\n\n[...]\n\n" + trim(utf8_clean_ends(t));
+}
 // Start the turn again with the system prompt and only the most recent turns of the transcript that fit in
 // `budget` tokens (oldest dropped first; the kept part starts at a user turn). Older turns are forgotten.
+// A long reply that does not fit whole (one that ran to the reply cap fills about the whole budget) is kept
+// shortened, with the message it answers, so the next turn can still refer to it: dropping it would drop
+// everything, as nothing older can fit either.
 static void restart_with_recent(Tokenizer & tok, int budget) {
     std::vector<std::pair<char, std::string>> keep;
     int used = 0;
     for (int i = (int)S.conv.size() - 1; i >= 0; --i) {
         const auto & t = S.conv[i];
-        const int n = (int)tok.encode(std::string("<|im_start|>") + (t.first == 'A' ? "assistant" : "user") + "\n" +
-                                      t.second + "<|im_end|>\n").size();
-        if (used + n > budget) break;
-        used += n; keep.insert(keep.begin(), t);
+        const int n = (int)tok.encode(turn_text(t)).size();
+        if (used + n <= budget) { used += n; keep.insert(keep.begin(), t); continue; }
+        const int room = budget - used;
+        if (t.first == 'A' && i > 0 && S.conv[i - 1].first == 'U' && room >= 160) {
+            // the user message whole if it takes at most half of what is left, else shortened to that half
+            const int frame = 12;   // "<|im_start|>assistant\n" ... "<|im_end|>\n" and margin
+            std::pair<char, std::string> u = S.conv[i - 1];
+            if ((int)tok.encode(turn_text(u)).size() > room / 2) u.second = shorten(tok, u.second, room / 2 - frame);
+            const int un = (int)tok.encode(turn_text(u)).size();
+            std::pair<char, std::string> a = {'A', shorten(tok, t.second, room - un - frame)};
+            if (un + (int)tok.encode(turn_text(a)).size() <= room) {
+                fprintf(stderr, "[serve] context full: the last reply is kept shortened to fit (%d of %d tokens)\n",
+                        (int)tok.encode(turn_text(a)).size(), n);
+                keep.insert(keep.begin(), a); keep.insert(keep.begin(), u);
+            }
+        }
+        break;
     }
     while (!keep.empty() && keep.front().first == 'A') keep.erase(keep.begin());
     fprintf(stderr, "[serve] context full: keeping the last %zu of %zu turns, dropping the oldest\n", keep.size(), S.conv.size());
@@ -1577,6 +1622,9 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
             force_close = false;
             if (S.pos + (int)close_ids.size() + g_drafts + 2 >= B.ctx) break;
             emit("</think>\n\n");
+            // the reply text and tokens carry the close too: the transcript keeps only what follows it, and a
+            // context rebuilt mid-reply re-reads these tokens
+            answer += "</think>\n\n"; gen.insert(gen.end(), close_ids.begin(), close_ids.end());
             closed = true;
             const int W = std::min(MTP_WIN, (int)close_ids.size());
             g_cap_from = S.pos + (int)close_ids.size() - W; g_mtp_base = g_cap_from + 1;
@@ -1594,6 +1642,7 @@ static void reply(Tokenizer & tok, const std::string & prompt, double t_send) {
                 // reasoning has used everything but the answer's share: close the block through the model
                 if (S.pos + (int)close_ids.size() >= B.ctx) break;
                 emit("</think>\n\n");
+                answer += "</think>\n\n"; gen.insert(gen.end(), close_ids.begin(), close_ids.end());   // as above
                 run_text(close_ids);
                 closed = true;
                 logits(0);
