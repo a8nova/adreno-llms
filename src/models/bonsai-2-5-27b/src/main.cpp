@@ -1692,7 +1692,15 @@ static int main_loop(Tokenizer & tok, int n_gen) {
         Cmd c = pop();
         if (c.k == END) break;
         if (c.k == SYSTEM) { if (c.payload != S.system) { S.system = c.payload; } continue; }
-        if (c.k == HIST) { S.hist.push_back({c.line == "A" ? 'A' : 'U', c.payload}); continue; }
+        if (c.k == HIST) {
+            // a replayed reply is read as the chat template writes an earlier turn: the answer only. The app
+            // stores the streamed text, which starts with the reasoning block when thinking was on.
+            std::string text = c.payload;
+            const size_t ce = text.rfind("</think>");
+            if (c.line == "A" && ce != std::string::npos) text = trim(text.substr(ce + 8));
+            S.hist.push_back({c.line == "A" ? 'A' : 'U', text});
+            continue;
+        }
         if (c.k == DRAFT) { draft(tok, c.payload); continue; }
         if (c.k == PROMPT) {
             if (!S.img_error.empty()) {
