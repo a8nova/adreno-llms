@@ -11,6 +11,7 @@
 // emits a step type not handled here.
 
 #include "tokenizer.h"
+#include "special_tokens.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -264,6 +265,9 @@ bool Tokenizer::load(const std::string& vocab_path) {
         if (b_len > 0) { in.read(&b[0], b_len); if (!in) return false; }
         merges_.emplace_back(std::move(a), std::move(b));
     }
+    auto enc = std::make_shared<bpe::Encoder>();
+    bpe_ = enc->build(token_to_id_, merges_, kSpecialTokens, sizeof(kSpecialTokens) / sizeof(kSpecialTokens[0]),
+                      bpe::Split::kGpt2Digits) ? enc : nullptr;
 
     bos_id_ = 0;
     eos_id_ = 0;
@@ -464,6 +468,7 @@ struct BpePairHash {
 // Build a rank map for merges so we can pick the lowest-rank pair each step.
 std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
     std::vector<int32_t> out;
+    if (bpe_) { bpe_->encode(text, out); return out; }
 
     // 1) pre_tokenizer Sequence: Digits + ByteLevel
     // Contract: (model metadata)::pre_tokenizer
