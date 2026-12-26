@@ -2,6 +2,7 @@
 
 #include "model.h"
 #include "prompt_pieces.h"
+#include "gpu_pacer.h"
 
 #include "benchmark.h"
 #include "debug_utils.h"
@@ -405,6 +406,7 @@ struct PromptPacer {
   int pieces = 0;        // finished in this pass
   cl_event waiting = nullptr;
   std::chrono::steady_clock::time_point t0;
+  std::chrono::steady_clock::time_point done_at, sent_at;   // for GPU_PACER's longest-piece report only
 
   static double piece_ms() {
     static const double ms = [] { const char* e = std::getenv("NNOPT_PIECE_MS"); return e && std::atof(e) > 0 ? std::atof(e) : 40.0; }();
@@ -415,7 +417,13 @@ struct PromptPacer {
     cl_event ev = nullptr;
     if (clEnqueueMarkerWithWaitList(queue, 0, nullptr, &ev) != CL_SUCCESS) ev = nullptr;
     clFlush(queue);
-    if (waiting) { clWaitForEvents(1, &waiting); clReleaseEvent(waiting); ++pieces; }
+    if (waiting) {
+      clWaitForEvents(1, &waiting); clReleaseEvent(waiting); ++pieces;
+      const auto now = std::chrono::steady_clock::now();   // the piece just waited for ran since the one before ended
+      GpuPacer::get().note_piece(std::chrono::duration<double, std::milli>(now - std::max(done_at, sent_at)).count());
+      done_at = now;
+    }
+    sent_at = std::chrono::steady_clock::now();
     waiting = ev;
   }
   void begin_pass() { pieces = 0; t0 = std::chrono::steady_clock::now(); }

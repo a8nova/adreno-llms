@@ -35,6 +35,7 @@
 #include "opencl_context.h"
 #include "vision_model.h"
 #include "load_image.h"
+#include "gpu_pacer.h"   // ANR fix: hand the GPU to the screen every ~50 ms (NNOPT_GPU_YIELD=1)
 
 static const int kMaxCtx = 16384;  // longest context (KV 64 KB/token -> 1 GB at 16384)
 static std::string g_cl_opts;   // build options of kernels.cl (BONSAI_ATTN_BENCH builds variants with them)
@@ -873,6 +874,10 @@ static void forward(const int * toks, int T, int pos0, bool fp16acc, const float
         launch("swiglu", (size_t)T * M.n_ff, 256, B.fg, B.fu, B.fs, T * M.n_ff);
         had_quant(B.fs, M.n_ff, 0, T);
         gemv(L(il, "ffn_down.weight"), B.x, 1, T);
+        // Prompt batches (host tokens or image rows) are enqueued back to back for the whole prompt:
+        // with NNOPT_GPU_YIELD=1 drain the queue every ~50 ms of layers so the screen's frames get the
+        // GPU in between. Decode and verify steps (tokens already on the GPU) are left alone.
+        if (toks || embd) GpuPacer::get().checkpoint(cl.q, "layer");
     }
 }
 
@@ -1295,6 +1300,7 @@ static int run(const int * toks, const float * emb, int n, const std::array<int,
     set_rope_rows(S.pos, ids, n);
     int last = 0;
     const double t0 = now_ms();
+    GpuPacer::get().begin();
     for (int i = 0; i < n; i += TB) {
         const int T = std::min(TB, n - i);
         forward(toks + i, T, S.pos, n < 64, emb ? emb + (size_t)i * M.n_embd : nullptr);
@@ -1302,6 +1308,7 @@ static int run(const int * toks, const float * emb, int n, const std::array<int,
         S.pos += T; last = T - 1;
         if (n > 64 && now_ms() - t0 > 5000 && (i / TB) % 16 == 0) { fprintf(stderr, "[prefill] %d/%d\n", i + T, n); fflush(stderr); }
     }
+    if (n > 64) GpuPacer::get().end("prompt", cl.q);   // one line per long read: pieces and the longest
     return last;
 }
 static int run_text(const std::vector<int> & t) {

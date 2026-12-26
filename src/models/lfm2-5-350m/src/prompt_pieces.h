@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <chrono>
 
+#include "gpu_pacer.h"   // NNOPT_GPU_YIELD=1 (the app): shorter pieces + the longest one in engine.log
+
 class PromptPieces {
 public:
     struct Cost {                     // one per kind of operation
@@ -45,7 +47,9 @@ public:
 
 private:
     using clock = std::chrono::steady_clock;
-    static constexpr double TARGET_MS = 100;
+    // In the app (NNOPT_GPU_YIELD=1) pieces of ~50 ms: with one waiting behind the running one, a frame of the
+    // screen then waits ~100 ms at most instead of ~200 ms.
+    const double TARGET_MS = GpuPacer::get().enabled() ? 50 : 100;
     struct Piece { cl_event event = nullptr; Cost* cost = nullptr; double work = 0; clock::time_point sent; };
 
     void hand_over(cl_command_queue queue, Cost* cost, double work) {
@@ -61,6 +65,7 @@ private:
             const double ms = std::chrono::duration<double, std::milli>(now - std::max(done_, prev_.sent)).count();
             // at most twice as much next time: a late wake-up here makes a piece look shorter than it was
             if (prev_.cost) prev_.cost->ms = std::max(ms / prev_.work, prev_.cost->ms / 2);
+            GpuPacer::get().note_piece(ms);
             done_ = now;
         }
         prev_ = p;

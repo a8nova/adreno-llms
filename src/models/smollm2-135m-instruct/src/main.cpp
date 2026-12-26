@@ -22,6 +22,7 @@
 #include <sstream>
 #include <chrono>
 #include <dlfcn.h>
+#include "gpu_pacer.h"
 
 // ── cl_qcom_recordable_queues probe (PDF §9.1.3).
 //   Mirrors the LFM2 probe (proven on Adreno 620, driver E031.37.12.07).
@@ -474,6 +475,7 @@ int main(int argc, char* argv[]) {
             const double ttft = got_first ? secs(t_req, t_first) : 0.0;
             const double dec_s = got_first ? secs(t_first, t_end) : 0.0;
             if (ttft > 0.0) {
+                GpuPacer::get().end("prompt");   // pieces since the last report, and the longest
                 std::cerr << "BENCHMARK time_to_first_token_sec: " << ttft << "\n";
                 std::cerr << "BENCHMARK prefill_tokens_per_sec: " << (prompt_toks / ttft) << "\n";
             }

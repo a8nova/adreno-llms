@@ -12,6 +12,7 @@
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <unistd.h>
+#include "gpu_pacer.h"
 #endif
 
 class BenchmarkTimer {
@@ -41,6 +42,7 @@ public:
                               ? (double)(n_generated_tokens - 1) / decode_s : -1.0;
         double peak_mb      = peak_memory_mb();
 
+        GpuPacer::get().end("prompt");
         fprintf(stderr, "BENCHMARK prefill_tokens_per_sec: %.4f\n", prefill_tps);
         fprintf(stderr, "BENCHMARK decode_tokens_per_sec: %.4f\n",  decode_tps);
         fprintf(stderr, "BENCHMARK time_to_first_token_sec: %.4f\n", first_token_set_ ? ttft_s : -1.0);
