@@ -24,6 +24,7 @@
 #include "opencl_context.h"
 #include "q1_mali.h"
 #include "long_ctx_diag.h"
+#include "gpu_pacer.h"       // ANR fix: hand the GPU to the screen every ~50 ms (NNOPT_GPU_YIELD=1)
 
 // BONSAI_PROF=1: clFinish-bracketed wall time per op family (the honest
 // profile — CL event times on CLBlast-style multi-kernel ops undercount).
@@ -102,6 +103,29 @@ class DeviceModel {
     // Returns how many it took (at least 1); stop between calls to react to the user.
     int read_prompt(const int* tokens, int n, int pos0);
 
+    cl_command_queue queue() { return ocl_.queue(); }
+
+    // Decode already waits for every token (read_token), so the screen gets the GPU between tokens. Only
+    // a token far longer than a frame is split: on Adreno with NNOPT_GPU_YIELD=1, a token over 3x the
+    // pacer budget (150 ms: an 8B on a budget phone) is cut into ~budget pieces by layers. Splitting
+    // every token cost 3% decode speed at 1.7B on an Adreno 650 (90 ms tokens), so those stay whole.
+    // `ms`: the last token's wall time from forward() to its read_token().
+    void pace_decode(double ms) {
+        GpuPacer& gp = GpuPacer::get();
+        if (!gp.enabled() || is_mali_) return;
+        const double budget = gp.budget_ms();
+        const int was = decode_split_;
+        if (ms > 3 * budget) {
+            const int pieces = (int)(ms / budget + 0.5);
+            decode_split_ = std::max(1, m_.layers / std::max(1, pieces));
+        } else if (ms < 2 * budget) {
+            decode_split_ = 0;                 // between 2x and 3x: keep what it was (no flapping)
+        }
+        if (decode_split_ != was)
+            fprintf(stderr, "GPU_PACER decode: token %.0f ms -> %s\n", ms,
+                    decode_split_ ? ("drain every " + std::to_string(decode_split_) + " layers").c_str() : "whole tokens");
+    }
+
     // Wait until everything enqueued so far has run on the GPU.
     void drain() {
         if (!is_mali_) return;
@@ -141,6 +165,8 @@ class DeviceModel {
     std::vector<int> ctr_;
     cl_event prompt_ev_ = nullptr;   // end of the piece of prompt work handed over last
     int piece_layers_ = 4;           // layers per piece, from the measured time of a pass
+    bool pace_layers_ = false;       // Adreno prompt with NNOPT_GPU_YIELD=1: GpuPacer checkpoint per layer
+    int decode_split_ = 0;           // decode: drain every this many layers (0 = the token is one piece)
     void hand_over_piece();
 
     void build_programs(const std::string& kdir);

@@ -21,6 +21,7 @@
 #include <direct.h>
 #else
 #include <sys/types.h>
+#include "gpu_pacer.h"
 #endif
 
 static std::vector<int> load_token_ids_from_file(const std::string& path) {
@@ -233,6 +234,7 @@ int main(int argc, char* argv[]) {
             auto secs = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b){ return std::chrono::duration<double>(b - a).count(); };
             const double ttft = got_first ? secs(t_req, t_first) : 0.0;
             const double dec_s = got_first ? secs(t_first, t_end) : 0.0;
+            GpuPacer::get().end("prompt");   // pieces since the last report, and the longest
             if (ttft > 0.0) { std::cerr << "BENCHMARK time_to_first_token_sec: " << ttft << "\n"; std::cerr << "BENCHMARK prefill_tokens_per_sec: " << (prompt_toks / ttft) << "\n"; }
             if (dec_s > 0.0 && gen_n > 1) std::cerr << "BENCHMARK decode_tokens_per_sec: " << ((gen_n - 1) / dec_s) << "\n";
             std::cerr << std::flush;

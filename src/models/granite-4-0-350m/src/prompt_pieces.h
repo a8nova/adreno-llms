@@ -7,6 +7,8 @@
 #include <CL/cl.h>
 #include <algorithm>
 #include <chrono>
+
+#include "gpu_pacer.h"   // NNOPT_GPU_YIELD=1 (the app): shorter pieces + the longest one in engine.log
 #include <cstring>
 
 class PromptPieces {
@@ -68,6 +70,7 @@ private:
             const double ms = std::chrono::duration<double, std::milli>(now - std::max(done_, prev_.sent)).count();
             // at most twice as much next time: a late wake-up here makes a piece look shorter than it was
             if (prev_.cost) prev_.cost->ms = std::max(ms / prev_.work, prev_.cost->ms / 2);
+            GpuPacer::get().note_piece(ms);
             done_ = now;
         }
         prev_ = p;

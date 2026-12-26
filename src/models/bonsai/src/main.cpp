@@ -203,6 +203,7 @@ static void run_reply(DeviceModel& model, Tokenizer& tok, const Nnb& nnb,
     // Progress while reading, so a long read is never mistaken for a hang: the app kills an engine
     // that prints nothing for 180 s, and one token here costs as much as one decode step.
     auto last = t0;
+    GpuPacer::get().begin();
     for (size_t i = keep; i + 1 < ids.size();) {
         if (can_stop && stop_requested()) { stopped = true; break; }
         const int took = model.read_prompt(&ids[i], (int)(ids.size() - 1 - i), pos);
@@ -217,13 +218,16 @@ static void run_reply(DeviceModel& model, Tokenizer& tok, const Nnb& nnb,
         }
     }
     model.drain();   // so the prompt time is the GPU's, and a stopped prompt leaves nothing running
+    GpuPacer::get().end("prompt", model.queue());
     auto t1 = clk::now();
     int produced = 0;
     for (int i = 0; !stopped && i < n_gen && pos < DeviceModel::CTX_CAP; ++i) {
         if (can_stop && stop_requested()) { stopped = true; break; }
+        const auto tt = clk::now();
         model.forward(cur, pos++, true);
         if (cached) cached->push_back(cur);
         cur = model.read_token();
+        model.pace_decode(std::chrono::duration<double, std::milli>(clk::now() - tt).count());
         if (cur == nnb.meta.eos) break;
         std::string piece = tok.decode({cur});
         fwrite(piece.data(), 1, piece.size(), stdout);

@@ -33,6 +33,7 @@
 #include "q1.h"
 #include "opencl_context.h"
 #include "long_ctx_diag.h"
+#include "gpu_pacer.h"       // ANR fix: hand the GPU to the screen every ~50 ms (NNOPT_GPU_YIELD=1)
 
 struct OpProf {
     bool on = false;
@@ -291,6 +292,7 @@ class DeviceModel {
 #endif
 
     DeviceModel(const Nnb& nnb, OpenCLContext& ocl, const std::string& kdir);
+    cl_command_queue queue() { return ocl_.queue(); }
     ~DeviceModel();
 
     int forward(int token, int pos, bool want_logits);

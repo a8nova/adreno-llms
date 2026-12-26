@@ -173,6 +173,8 @@ int DeviceModel::forward(int token, int pos, bool want_logits) {
         run_gemv_hybrid(w.wd, gate_, xb2_, H, FF, 0, w.down_host, H);
         run_add(x_, xb2_, H);
         prof_.end("gemv_down");
+        if (pace_layers_) GpuPacer::get().checkpoint(q, "layer");
+        else if (decode_split_ && (L + 1) % decode_split_ == 0 && L + 1 < m_.layers) clFinish(q);
     }
     if (!want_logits) return -1;   // in-order queue: no finish needed
     prof_.begin();
@@ -255,6 +257,15 @@ int DeviceModel::read_prompt(const int* tokens, int n, int pos0) {
     const bool paced = prompt_ev_ != nullptr;   // the pass before this one set the pace
     const auto t0 = std::chrono::steady_clock::now();
     if (mali_fwd_) mali_forward(tokens, M, pos0, false);
+    else if (!is_mali_ && GpuPacer::get().enabled()) {
+        // Adreno in the app (NNOPT_GPU_YIELD=1): enqueueing a whole long prompt let the driver submit
+        // it in batches of a second or more, and the screen's frames waited behind them (freezes up
+        // to 1.2 s on a Razr 2020 with a 1550-token prompt; chat ANRs in Play vitals). The pacer
+        // drains the queue every ~50 ms of layers instead. Same kernels, same order, same results.
+        pace_layers_ = true;
+        forward(tokens[0], pos0, false);
+        pace_layers_ = false;
+    }
     else       forward(tokens[0], pos0, false);
     if (!is_mali_) return M;   // Adreno: enqueue everything, as before (the flushes cost it about 10%)
     hand_over_piece();

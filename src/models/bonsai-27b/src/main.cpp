@@ -324,6 +324,7 @@ static void run_turn(DeviceModel& model, Tokenizer& tok, const Nnb& nnb, VlmSess
     // Progress while reading: replaying a long transcript after a respawn runs one token per forward
     // and prints nothing else, and the app gives up on an engine that stays silent for 5 minutes.
     auto last = t0;
+    GpuPacer::get().begin();
     for (size_t i = 0; i < pre.size(); ++i) {
         model.forward(pre[i], s.pos++, false);
         if (clk::now() - last > std::chrono::seconds(5)) {
@@ -352,6 +353,7 @@ static void run_turn(DeviceModel& model, Tokenizer& tok, const Nnb& nnb, VlmSess
     }
     // Last token of `post` is the one we generate FROM, so stop one short.
     for (size_t i = 0; i + 1 < post.size(); ++i) model.forward(post[i], s.pos++, false);
+    GpuPacer::get().end("prompt", model.queue());
     auto t1 = clk::now();
 
     // Device-fed decode with ONE step of lookahead.

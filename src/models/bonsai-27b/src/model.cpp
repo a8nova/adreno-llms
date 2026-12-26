@@ -461,6 +461,7 @@ void DeviceModel::forward_batch(const float* embs, int count, int pos0) {
             run_gemm(bw.wd, pf_gate_, pf_xsum_, pf_mix_, H, FF, C);
             run_add(pf_x_, pf_mix_, C * H);
             prof_.end("b.mlp");
+            GpuPacer::get().checkpoint(q, "pf layer");   // no-op unless NNOPT_GPU_YIELD=1
         }
         clFinish(q);
     }
@@ -573,6 +574,10 @@ int DeviceModel::forward_body(int pos, bool want_logits) {
         mlp_block(L, bw);
         run_add(x_, mix_, H);
         prof_.end("mlp");
+        // Prompt tokens (no logits) are enqueued back to back for the whole prompt: with
+        // NNOPT_GPU_YIELD=1 drain the queue every ~50 ms of layers so the screen's frames get the GPU
+        // in between. Decode steps keep their own per-token sync and are left alone.
+        if (!want_logits) GpuPacer::get().checkpoint(ocl_.queue(), "layer");
         // DUMP_DIR: write the residual stream after each block, same filenames
         // the host reference uses, so scripts/diff_block.py-style comparison
         // localises a device/host divergence to ONE block.
