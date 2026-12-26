@@ -6,6 +6,7 @@
 #pragma once
 #include "opencl_context.h"
 #include "weights.h"
+#include "gpu_pacer.h"     // ANR fix: hand the GPU to the UI every ~30 ms
 #include <CL/cl.h>
 #include <clblast_c.h>      // #5 im2col → GEMM
 #include <cstdio>
@@ -151,7 +152,15 @@ struct Engine {
         run_kernel(k, dim, g, nullptr, name);
     }
     void run_kernel(cl_kernel k, cl_uint dim, const size_t* g, const size_t* local, const char* name){
-        if(!profile){ clEnqueueNDRangeKernel(cl.queue(), k, dim, nullptr, g, local, 0, nullptr, nullptr); return; }
+        if(!profile){
+            // ANR fix: with NNOPT_GPU_YIELD=1 (the app), long kernels run in ~30 ms slices so the
+            // phone's UI frames get the GPU in between. gemm_tiled / conv1d_local index by
+            // get_group_id, which a global offset does not shift, so they are never sliced.
+            GpuPacer& gp=GpuPacer::get();
+            if(gp.enabled() && name && strcmp(name,"gemm_tiled")!=0 && strcmp(name,"conv1d_local")!=0){
+                gp.run_sliced(cl.queue(), k, dim, g, local, name); return; }
+            clEnqueueNDRangeKernel(cl.queue(), k, dim, nullptr, g, local, 0, nullptr, nullptr);
+            gp.checkpoint(cl.queue(), name); return; }
         cl_event ev=nullptr;
         clEnqueueNDRangeKernel(cl.queue(), k, dim, nullptr, g, local, 0, nullptr, &ev);
         clWaitForEvents(1, &ev);                          // GPU timer needs the cmd complete
@@ -316,6 +325,7 @@ struct Engine {
             (size_t)Cout,(size_t)Tout,(size_t)Kd, one, w,0,(size_t)Kd, col.mem,0,(size_t)Tout,
             zero, out.mem,0,(size_t)Tout, &q, nullptr);
         if(st!=CLBlastSuccess) fprintf(stderr,"CLBlast Hgemm err=%d (%s)\n",(int)st, base.c_str());
+        GpuPacer::get().checkpoint(q, "hgemm");
         cl_mem b=bias(base);
         if(b){ cl_kernel bk=kern("add_bias"); clSetKernelArg(bk,0,sizeof(cl_mem),&out.mem); clSetKernelArg(bk,1,sizeof(cl_mem),&b);
                clSetKernelArg(bk,2,4,&Cout); clSetKernelArg(bk,3,4,&Tout);
