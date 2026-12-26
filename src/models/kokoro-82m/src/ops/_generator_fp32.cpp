@@ -13,6 +13,7 @@
 #include "weights.h"
 #include "debug_utils.h"
 #include "profiler.h"
+#include "gpu_pacer.h"
 #include "model_config.h"
 #include "utils.h"
 
@@ -3563,6 +3564,12 @@ extern "C" int op_decoder_gpu_fp32(OpenCLContext& cl_ctx, Weights& weights, cl_c
 #ifdef NNOPT_DEBUG
         incompat = true;   // TICK clFinish + layer checks can't live in a recording
 #endif
+        // NNOPT_GPU_YIELD=1 (the app): a replayed recording is the whole generator span as one GPU
+        // submission (most of a chunk's GPU time), and the UI's frames cannot get between its kernels.
+        // Run the span live so every kernel goes through the GPU pacer instead (same kernels, same
+        // output; the recording only saves dispatch cost, and only replays when consecutive chunks
+        // have the same length).
+        if (GpuPacer::get().enabled()) incompat = true;
         s_rec_enabled = (gate && !incompat && cl_ctx.has_recordable_queues()) ? 1 : 0;
     }
     // GPU fp32 iSTFT by default (the old precision bug was the fp16 kernel);

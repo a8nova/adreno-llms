@@ -1,4 +1,5 @@
 #include "profiler.h"
+#include "gpu_pacer.h"   // ANR fix: hand the GPU to the UI every ~50 ms (NNOPT_GPU_YIELD=1)
 
 #include <algorithm>
 #include <cstdio>
@@ -87,8 +88,14 @@ cl_int nnopt_enqueue_profiled(cl_command_queue queue, cl_kernel kernel,
                               cl_uint num_wait, const cl_event* wait_list,
                               cl_event* evt) {
     if (!KernelProfiler::enabled() || evt != nullptr) {
-        return clEnqueueNDRangeKernel(queue, kernel, work_dim, gwo, gws, lws,
-                                      num_wait, wait_list, evt);
+        // With NNOPT_GPU_YIELD=1 (the app) kernels are paced, and long ones sliced, so the
+        // phone's UI frames get the GPU in between. Otherwise a plain passthrough.
+        if (evt == nullptr && num_wait == 0 && GpuPacer::get().enabled())
+            return GpuPacer::get().enqueue(queue, kernel, work_dim, gwo, gws, lws);
+        cl_int e = clEnqueueNDRangeKernel(queue, kernel, work_dim, gwo, gws, lws,
+                                          num_wait, wait_list, evt);
+        GpuPacer::get().checkpoint(queue);
+        return e;
     }
     char name[160] = {0};
     clGetKernelInfo(kernel, CL_KERNEL_FUNCTION_NAME, sizeof(name) - 64, name, nullptr);
