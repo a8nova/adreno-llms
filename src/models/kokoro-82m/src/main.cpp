@@ -37,6 +37,7 @@
 //   };
 
 #include <cstdlib>
+#include "gpu_pacer.h"   // ANR fix: per-chunk pacing report
 #include "model.h"
 #include "model_config.h"
 #include "opencl_context.h"
@@ -398,8 +399,10 @@ int main(int argc, char** argv) {
                                          vp.begin() + (size_t)(vidx + 1) * 256);
 
                 std::vector<int16_t> chunk_pcm;
+                GpuPacer::get().reset_clock();   // idle time between chunks is not GPU time
                 const auto t0 = std::chrono::steady_clock::now();
                 const int rc2 = model.forward_graph(ids, style, chunk_pcm);
+                GpuPacer::get().report("chunk");
                 const double synth_s = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t0).count();
                 if (rc2 != 0) {

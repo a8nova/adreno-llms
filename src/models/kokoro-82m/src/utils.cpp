@@ -2,6 +2,7 @@
 #include "debug_utils.h"   // NNOPT_ERROR_FMT — used by element_add / pytorch_linear / etc.
 #include "profiler.h"      // KernelProfiler::event_for — dormant unless NNOPT_PROFILE=1.
 #include "opencl_context.h" // nnopt_build_program_cached — skinny-GEMM program
+#include "gpu_pacer.h"     // ANR fix: GPU pacing checkpoints (NNOPT_GPU_YIELD=1)
 
 #include <clblast.h>       // clblast::Gemm — used by pytorch_linear (dtype-templated dispatch).
 
@@ -223,6 +224,7 @@ bool element_add_inplace(cl_command_queue queue, cl_program utils_program,
     size_t gws = n;
     err = clEnqueueNDRangeKernel(queue, s_cached_kernel, 1, nullptr, &gws, nullptr, 0, nullptr,
                                  KernelProfiler::event_for("util_element_add_inplace"));
+    GpuPacer::get().checkpoint(queue, "element_add_inplace");
     if (err != CL_SUCCESS) {
         NNOPT_ERROR_FMT("element_add_inplace: clEnqueueNDRangeKernel failed (%d)", err);
         return false;
@@ -266,6 +268,7 @@ cl_mem element_add(cl_command_queue queue, cl_program utils_program, cl_mem a, c
     size_t global_size = n;
     err = clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global_size, nullptr, 0, nullptr,
                                  KernelProfiler::event_for("util_element_add"));
+    GpuPacer::get().checkpoint(queue, "element_add");
     if (err != CL_SUCCESS) {
         NNOPT_ERROR_FMT("element_add: clEnqueueNDRangeKernel failed (%d)", err);
     }
@@ -293,6 +296,7 @@ bool split_last_dim_2(cl_command_queue queue, cl_program utils_program,
     size_t global_size = (size_t)rows * (size_t)half_cols;
     err = clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global_size, nullptr, 0, nullptr,
                                  KernelProfiler::event_for("util_split_last_dim_2"));
+    GpuPacer::get().checkpoint(queue, "split_last_dim_2");
     if (err != CL_SUCCESS) {
         NNOPT_ERROR_FMT("split_last_dim_2: clEnqueueNDRangeKernel failed (%d)", err);
         clReleaseKernel(kernel);
@@ -1112,6 +1116,7 @@ bool pytorch_linear(cl_command_queue queue,
         &queue,
         nullptr);
 #endif
+    GpuPacer::get().checkpoint(queue, "clblast_gemm");
     if (status != clblast::StatusCode::kSuccess) {
         // Enrich the failure message with: (1) the CLBlast status name,
         // (2) the requested M/N/K, (3) the actual buffer sizes for x/W/out
@@ -1210,6 +1215,7 @@ bool pytorch_conv1d(cl_command_queue queue,
         &queue,
         nullptr);
 #endif
+    GpuPacer::get().checkpoint(queue, "clblast_gemm");
     if (status != clblast::StatusCode::kSuccess) {
         // Same enrichment pattern as pytorch_linear, with conv1d's weight
         // layout: HF Conv1D stores W as [K, N] (in, out), so W's required

@@ -1,4 +1,5 @@
 #include "opencl_context.h"
+#include "gpu_pacer.h"     // register kernel sources for the GPU pacer
 #include "debug_utils.h"   // NNOPT_ERROR_FMT — used in build_program / build_program_from_file below.
 #include <dlfcn.h>         // dlsym — cl_qcom_recordable_queues entry points.
 
@@ -234,6 +235,7 @@ cl_program OpenCLContext::build_program(const std::string& source, const std::st
         return nullptr;
     }
 
+    GpuPacer::get().register_program(program, source.c_str());
     return program;
 }
 
@@ -334,7 +336,25 @@ static bool nnopt_write_file(const std::string& path,
     return w == n;
 }
 
+static cl_program nnopt_build_program_cached_impl(cl_context ctx,
+                                       cl_device_id dev,
+                                       const char* source,
+                                       const char* options,
+                                       const char* cache_key,
+                                       cl_int* out_err);
+
 cl_program nnopt_build_program_cached(cl_context ctx,
+                                       cl_device_id dev,
+                                       const char* source,
+                                       const char* options,
+                                       const char* cache_key,
+                                       cl_int* out_err) {
+    cl_program p = nnopt_build_program_cached_impl(ctx, dev, source, options, cache_key, out_err);
+    GpuPacer::get().register_program(p, source);   // binary-cache programs have no CL source
+    return p;
+}
+
+static cl_program nnopt_build_program_cached_impl(cl_context ctx,
                                        cl_device_id dev,
                                        const char* source,
                                        const char* options,
