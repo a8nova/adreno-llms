@@ -5,9 +5,17 @@
 
 > **Not only Adreno.** The kernels started on Adreno 6xx, and the engine now also runs on Mali phones such as the Galaxy A16. Galaxy A16 4G (Mali-G57 MC2), the engine shipped in Edgi 1.0.13: LFM2.5-230M Q4 decodes at **34 tok/s** and answers a 111-token prompt in **1.9 to 2.5 s**; Bonsai-1.7B Q1_0 decodes at **about 22 tok/s**. Other Mali phones, LFM2.5-230M Q4 decode: Galaxy A06 (Mali-G52 MC2) 19.8 tok/s, Galaxy A35 (Mali-G68 MP5) 23.3 tok/s, Pixel 7 (Mali-G710) 38.4 tok/s. Edgi is also tested on Xclipse (Galaxy A55, Galaxy S24 Exynos) and PowerVR (Galaxy A03s, Pixel 10) phones.
 
+## 🧭 Design philosophy
 
-https://github.com/user-attachments/assets/c5723e58-6bc7-4fbc-921b-59388e26f2c9
+**The number one goal of this engine is to add new models and modalities at the speed of light.**
 
+I have been building inference engines since 2017. In almost every inference engine out there today, even a simple change takes a long time, and adding a new model often breaks other models. Everything is shared, so everything is coupled.
+
+adreno-llms is designed the opposite way, and that is the fundamental difference from other open-source inference engines: **there is absolutely no shared code between models.** Every model has its own engine, with its own kernels, its own runtime and its own build (sizes of the same model family, like Bonsai 1.7B, 4B and 8B, share one engine). Changing one model can never break another.
+
+On paper this looks wasteful, and like a maintenance nightmare. It is a tradeoff, and one I'm willing to make, because it lets me add new models faster than any other open-source inference engine. It also fits how the engine is used: most developers will only pull one or two models from this repo, so they can take exactly what they need and nothing else.
+
+**Everything runs on the GPU.** The engine was first designed for older phones that have no NPU, and whose CPUs aren't powerful enough for these models. To this day the GPU wins on portability: I write the code once, and it runs on any phone with a GPU, which is every phone out there. NPUs are per-vendor work, which is a nightmare for developers.
 
 ## ✨ NEW: eight modalities on-device — Vision, Speech, Listening, Music, Translation, Voice cloning, Depth & Diffusion audio
 
@@ -21,15 +29,6 @@ Beyond text generation, eight model types now run **fully on-device** on Adreno 
 - **🎙️ Voice cloning (tone-color conversion)** — [OpenVoice V2](src/models/openvoice-v2/): speech in → the same speech re-voiced in a target speaker's tone color, fused single-pass clone at ~2× real-time.
 - **🏔️ Depth (monocular depth estimation)** — [Depth-Anything-V2-Small](src/models/depth-anything-v2-small/): single RGB image in, per-pixel depth map out — 5.2 s/frame at 518×686 fp16 on Adreno 620, cosine 0.99999 vs the PyTorch reference.
 - **🌊 Diffusion audio (text→audio)** — [Stable Audio Open Small](src/models/stable-audio-open-small/): the first latent-diffusion port — T5 conditioning + 8-step DiT + VAE decode fully on device, 11 s stereo 44.1 kHz clip in ~100–130 s (thermal-dependent).
-
-<!-- Drop your demo .mp4 into a GitHub PR/issue, copy the resulting
-     https://github.com/user-attachments/assets/<uuid> URL, and replace
-     the placeholder line below. GitHub renders it inline. -->
-
-
-https://github.com/user-attachments/assets/d7f1d479-bd01-4003-8a22-18a253fb0b90
-
-
 
 ## 📲 Apps built on adreno-llms
 
