@@ -137,8 +137,10 @@ struct Chat {
                 keep = 0;
             }
         }
+        // The copy also holds the inputs after `keep`, which are no longer this conversation's: if this prompt is
+        // stopped before it takes a new copy, the next one must not go back to it.
+        if (keep < snap_len) snap_len = 0;
         cached.resize(keep);
-        if (!keep) snap_len = 0;
         return keep;
     }
 
