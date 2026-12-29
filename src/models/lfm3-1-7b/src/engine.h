@@ -203,9 +203,9 @@ static void load_blob(const std::string& dir, const std::string& stem, Weights& 
 struct Shape { int lpr, rpl, wg; };                  // q4.cl: lanes per row group, rows per lane group, work-group size
 static const int NMT = 4;
 static const int MTS[NMT] = {1, 2, 4, 8};            // rows of X per call; more rows run as several calls
-static Shape SH_Q4[NMT] = {{4, 2, 64}, {4, 2, 64}, {4, 2, 64}, {4, 1, 64}};
-static Shape SH_I8[NMT] = {{4, 2, 64}, {4, 2, 64}, {4, 2, 64}, {4, 1, 64}};
-static cl_kernel k_q4[NMT], k_i8[NMT], k_quant, k_embed, k_rms, k_qkrope, k_attn, k_convw, k_convo, k_silu, k_topk;
+static Shape SH_Q4[NMT] = {{8, 2, 64}, {8, 2, 64}, {8, 2, 64}, {4, 2, 64}};
+static Shape SH_I8[NMT] = {{16, 4, 64}, {8, 2, 64}, {8, 2, 64}, {4, 2, 64}};
+static cl_kernel k_q4[NMT], k_i8[NMT], k_quant, k_nq, k_sq, k_cq, k_embed, k_qkrope, k_attn, k_topk;
 static cl_mem g_xq, g_xs;                            // int8 activations of the current product
 static int g_dot = 0;
 static std::string g_ops_src, g_q4_src;
@@ -235,24 +235,15 @@ static void mm_run(cl_kernel k, Shape s, cl_mem W, cl_mem Sc, cl_mem Y, int K, i
     launch(k, 2, g, l, name, mt, N, K);
 }
 
-// Y[m, :] = W X[m, :] for M rows
-static void mm(const Weights& w, const char* wn, bool i8, cl_mem X, cl_mem Y, int K, int N, int M, int ldy, const char* name) {
+// Y[m, :] = W X[m, :] for M rows; X is already in g_xq / g_xs (one of the *_quant kernels put it there)
+static void mm(const Weights& w, const char* wn, bool i8, cl_mem Y, int K, int N, int M, int ldy, const char* name) {
     cl_mem W = w.get(wn), Sc = w.get(std::string(wn) + ".s");
-    quant_x(X, K, M, K);
     for (int m = 0; m < M;) {
         int v = NMT - 1;
         while (MTS[v] > M - m) v--;
         mm_run(i8 ? k_i8[v] : k_q4[v], i8 ? SH_I8[v] : SH_Q4[v], W, Sc, Y, K, N, MTS[v], ldy, m, name);
         m += MTS[v];
     }
-}
-
-static void rmsnorm(cl_mem X, cl_mem W, cl_mem Y, int rows, int Dm, int ldx, int ldy, int add, const char* name) {
-    cl_kernel k = k_rms;
-    float eps = EPS;
-    arg(k, 0, X); arg(k, 1, W); arg(k, 2, Y); arg(k, 3, Dm); arg(k, 4, ldx); arg(k, 5, ldy); arg(k, 6, eps); arg(k, 7, add);
-    size_t g = (size_t)rows * 64, l = 64;
-    launch(k, 1, &g, &l, name, rows, Dm, 0);
 }
 
 static void topk(cl_mem L, int rows, int N, int ldl, int K, cl_mem ids, cl_mem vals, int ldo) {
@@ -264,7 +255,7 @@ static void topk(cl_mem L, int rows, int N, int ldl, int K, cl_mem ids, cl_mem v
 
 struct Target {
     Weights w;
-    cl_mem x, xn, big, att, o, g, logits, tok, ids, vals;
+    cl_mem x, big, att, o, logits, tok, ids, vals;
     cl_mem kc[NL], vc[NL], ring[NL];
 
     void alloc() {
@@ -272,11 +263,9 @@ struct Target {
         g_xq = buf((size_t)MAXM * FF);
         g_xs = buf((size_t)MAXM * FF / 32 * 8);
         x = buf(MAXM * D * f);
-        xn = buf(MAXM * D * f);
         big = buf(MAXM * 2 * FF * f);
         att = buf(MAXM * D * f);
         o = buf(MAXM * D * f);
-        g = buf(MAXM * FF * f);
         logits = buf((size_t)MAXM * VOCAB * f);
         tok = buf(64 * sizeof(int));
         ids = buf(MAXM * 32 * sizeof(int));
@@ -294,6 +283,16 @@ struct Target {
         }
     }
 
+    // Residual update with the last product (or none), then the next product's normalized int8 input
+    void norm_quant(cl_mem post, cl_mem pre, int rows, int rrow, int add) {
+        cl_kernel k = k_nq;
+        float eps = EPS;
+        arg(k, 0, o); arg(k, 1, post); arg(k, 2, x); arg(k, 3, pre); arg(k, 4, g_xq); arg(k, 5, g_xs); arg(k, 6, add);
+        arg(k, 7, rrow); arg(k, 8, eps);
+        size_t gs = (size_t)rows * 64, ls = 64;
+        launch(k, 1, &gs, &ls, "norms + quant", rows, D, 0);
+    }
+
     // One causal forward of M (<= MAXM) tokens at positions p0..p0+M-1, token ids from `tokbuf`.
     // Logits (fp32) for rows [lrow, M) land in logits[0 .. M-lrow) when lrow < M.
     void forward(cl_mem tokbuf, int M, int p0, int lrow) {
@@ -305,28 +304,25 @@ struct Target {
             launch(k, 2, gs, ls, "embed", M, D, 0);
         }
         char nm[64];
+        // modeling_lfm3.py:472-500: h = x + post_operator_norm(op(operator_norm(x)));
+        //                           out = h + post_ffn_norm(mlp(ffn_norm(h)))
         for (int i = 0; i < NL; i++) {
-            auto W = [&](const char* s) { snprintf(nm, sizeof nm, "L%d.%s", i, s); return w.get(nm); };
-            auto P = [&](const char* s, cl_mem X, cl_mem Y, int K, int N, int ldy, const char* label) {
+            auto Wl = [&](int l, const char* s) { snprintf(nm, sizeof nm, "L%d.%s", l, s); return w.get(nm); };
+            auto W = [&](const char* s) { return Wl(i, s); };
+            auto P = [&](const char* s, cl_mem Y, int K, int N, const char* label) {
                 snprintf(nm, sizeof nm, "L%d.%s", i, s);
-                mm(w, nm, false, X, Y, K, N, M, ldy, label);
+                mm(w, nm, false, Y, K, N, M, N, label);
             };
-            // modeling_lfm3.py:472-500: h = x + post_operator_norm(op(operator_norm(x)));
-            //                           out = h + post_ffn_norm(mlp(ffn_norm(h)))
-            rmsnorm(x, W("operator_norm"), xn, M, D, D, D, 0, "rmsnorm");
+            norm_quant(Wl(i ? i - 1 : 0, "post_ffn_norm"), W("operator_norm"), M, 0, i > 0);
             if (LT[i] == 0) {
-                P("in_proj", xn, big, D, 3 * D, 3 * D, "conv in_proj");
-                cl_kernel k = k_convw;
-                int d = D;
-                arg(k, 0, big); arg(k, 1, d); arg(k, 2, ring[i]); arg(k, 3, p0);
-                size_t gs[2] = {(size_t)D, (size_t)M}, ls[2] = {64, 1};
-                launch(k, 2, gs, ls, "conv write", M, D, 0);
-                k = k_convo;
-                arg(k, 0, big); arg(k, 1, d); arg(k, 2, ring[i]); arg(k, 3, W("conv_w")); arg(k, 4, att); arg(k, 5, p0);
-                launch(k, 2, gs, ls, "conv", M, D, 7);
-                P("out_proj", att, o, D, D, D, "conv out_proj");
+                P("in_proj", big, D, 3 * D, "conv in_proj");
+                cl_kernel k = k_cq;
+                arg(k, 0, big); arg(k, 1, ring[i]); arg(k, 2, W("conv_w")); arg(k, 3, p0); arg(k, 4, g_xq); arg(k, 5, g_xs);
+                size_t gs[2] = {(size_t)D / 32, (size_t)M};
+                launch(k, 2, gs, nullptr, "conv + quant", M, D, 7);
+                P("out_proj", o, D, D, "conv out_proj");
             } else {
-                P("qkvg", xn, big, D, QKVG, QKVG, "qkvg proj");
+                P("qkvg", big, D, QKVG, "qkvg proj");
                 bool full = LT[i] == 1;
                 int ang = full ? 32 : 64;  // partial_rotary_factor 0.5 on full attention
                 float theta = full ? 1e6f : 1e4f, eps = EPS;
@@ -342,33 +338,32 @@ struct Target {
                 arg(k, 0, big); arg(k, 1, ld); arg(k, 2, nq); arg(k, 3, nkv); arg(k, 4, goff); arg(k, 5, kc[i]);
                 arg(k, 6, vc[i]); arg(k, 7, mp); arg(k, 8, att); arg(k, 9, ldo); arg(k, 10, p0); arg(k, 11, win); arg(k, 12, 0);
                 size_t ga[2] = {(size_t)NQ * 64, (size_t)M};
-                launch(k, 2, ga, ls, "attention", M, NQ, p0 + M);
-                P("o_proj", att, o, D, D, D, "o_proj");
+                launch(k, 2, ga, ls, "attention", M, NQ, 0);
+                quant_x(att, D, M, D);
+                P("o_proj", o, D, D, "o_proj");
             }
-            rmsnorm(o, W("post_operator_norm"), x, M, D, D, D, 1, "rmsnorm add");
-            rmsnorm(x, W("ffn_norm"), xn, M, D, D, D, 0, "rmsnorm");
-            P("w13", xn, big, D, 2 * FF, 2 * FF, "mlp w1|w3");
+            norm_quant(W("post_operator_norm"), W("ffn_norm"), M, 0, 1);
+            P("w13", big, D, 2 * FF, "mlp w1+w3");
             {
-                cl_kernel k = k_silu;
-                int ff = FF;
-                arg(k, 0, big); arg(k, 1, g); arg(k, 2, ff);
-                size_t gs[2] = {(size_t)FF, (size_t)M}, ls[2] = {64, 1};
-                launch(k, 2, gs, ls, "silu mul", M, FF, 0);
+                cl_kernel k = k_sq;
+                int kb = FF / 32;
+                arg(k, 0, big); arg(k, 1, kb); arg(k, 2, g_xq); arg(k, 3, g_xs);
+                size_t gs[2] = {(size_t)kb, (size_t)M};
+                launch(k, 2, gs, nullptr, "silu + quant", M, FF, 0);
             }
-            P("w2", g, o, FF, D, D, "mlp w2");
-            rmsnorm(o, W("post_ffn_norm"), x, M, D, D, D, 1, "rmsnorm add");
+            P("w2", o, FF, D, "mlp w2");
+            if ((i & 3) == 3) CK(p_clFlush(q));   // let the GPU start while the rest is being queued
         }
         if (lrow < M) {
-            int r = M - lrow;
-            cl_mem src = x;
-            if (lrow > 0) {
-                CK(p_clEnqueueCopyBuffer(q, x, att, (size_t)lrow * D * sizeof(float), 0, (size_t)r * D * sizeof(float), 0,
-                                         nullptr, nullptr));
-                src = att;
-            }
-            rmsnorm(src, w.get("final_norm"), xn, r, D, D, D, 0, "rmsnorm");
-            mm(w, "embed", true, xn, logits, D, VOCAB, r, VOCAB, "lm_head");
+            // only the rows whose logits are wanted: move their last product to the front of `o`
+            const int r = M - lrow;
+            if (lrow > 0)
+                CK(p_clEnqueueCopyBuffer(q, o, att, (size_t)lrow * D * 4, 0, (size_t)r * D * 4, 0, nullptr, nullptr));
+            if (lrow > 0) std::swap(o, att);
+            snprintf(nm, sizeof nm, "L%d.post_ffn_norm", NL - 1);
+            norm_quant(w.get(nm), w.get("final_norm"), r, lrow, 1);
+            if (lrow > 0) std::swap(o, att);
+            mm(w, "embed", true, logits, D, VOCAB, r, VOCAB, "lm_head");
         }
     }
 };
-

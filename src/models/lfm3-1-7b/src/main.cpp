@@ -166,16 +166,28 @@ int main(int argc, char** argv) {
     }
     std::vector<int> out;
     double t2 = 0;
-    for (int pos = P;; pos++) {
-        int id;
+    // The next step is queued before this step's token is read back: its id is already in T.tok on the GPU.
+    const bool ahead = !(getenv("LFM3_AHEAD") && atoi(getenv("LFM3_AHEAD")) == 0);
+    int id[2];
+    cl_event ev[2] = {};
+    auto pick = [&](int i) {
         topk(T.logits, 1, VOCAB, VOCAB, 1, T.tok, T.vals, 1);
-        CK(p_clEnqueueReadBuffer(q, T.tok, CL_TRUE, 0, 4, &id, 0, nullptr, nullptr));
+        CK(p_clEnqueueReadBuffer(q, T.tok, CL_FALSE, 0, 4, &id[i & 1], 0, nullptr, &ev[i & 1]));
+        CK(p_clFlush(q));
+    };
+    pick(0);
+    for (int n = 0;; n++) {
+        const bool more = n + 1 < max_new;
+        if (ahead && more) { T.forward(T.tok, 1, P + n, 0); pick(n + 1); }
+        CK(p_clWaitForEvents(1, &ev[n & 1]));
+        p_clReleaseEvent(ev[n & 1]);
         if (g_prof) { prof_collect(); g_phase = "decode"; }
-        if (out.empty()) t2 = now_ms();
-        out.push_back(id);
-        if (id == EOS || (int)out.size() >= max_new) break;
-        T.forward(T.tok, 1, pos, 0);
+        if (!n) t2 = now_ms();
+        out.push_back(id[n & 1]);
+        if (out.back() == EOS || !more) break;
+        if (!ahead) { T.forward(T.tok, 1, P + n, 0); pick(n + 1); }
     }
+    CK(p_clFinish(q));
     double t3 = now_ms();
     printf("prompt_ids:"); for (int i : p) printf(" %d", i);
     printf("\noutput_ids:"); for (int i : out) printf(" %d", i);

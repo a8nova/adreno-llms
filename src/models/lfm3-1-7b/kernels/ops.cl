@@ -30,26 +30,6 @@ static inline float group_max64(__local float* red, float v) {
     return r;
 }
 
-// modeling_lfm3.py:61-66 Lfm3RMSNorm: weight * (x * rsqrt(mean(x^2) + eps)), in fp32
-// one work-group per row; Y = norm(X) * W, or with add: R += norm(X) * W (sandwich post-norm + residual)
-__kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
-void rmsnorm(__global const float* X, __global const float* W, __global float* Y, int D, int ldx, int ldy,
-             float eps, int add) {
-    __local float red[WG];
-    int row = get_group_id(0);
-    int t = get_local_id(0);
-    __global const float* x = X + row * ldx;
-    float s = 0.f;
-    for (int d = t; d < D; d += WG) s += x[d] * x[d];
-    s = group_sum64(red, s);
-    float inv = rsqrt(s / (float)D + eps);
-    __global float* y = Y + row * ldy;
-    for (int d = t; d < D; d += WG) {
-        float v = W[d] * (x[d] * inv);
-        if (add) y[d] += v; else y[d] = v;
-    }
-}
-
 // Per-head RMSNorm (q_norm / k_norm, over 128 dims) then RoPE with rotate_half (modeling_lfm3.py:160-164,204-211),
 // inv_freq[i] = theta^(-2i/128) for i < n_ang, 0 beyond (zero-tail partial rotary, :105-111).
 // QKV row: q [nq*128] | k [nkv*128] | v [nkv*128] | ...; one work-group (64) per (token, head) for q and k heads.
@@ -154,41 +134,6 @@ void attention(__global const float* QKV, int ld, int nq, int nkv, int gate_off,
     float f = g / sum;
     O[m * ldo + h * 128 + t] = a0 * f;
     O[m * ldo + h * 128 + t + 64] = a1 * f;
-}
-
-// Lfm3ShortConv (modeling_lfm3.py:371-422): BCx = in_proj(x) chunked B | C | x; Bx = B * x goes into a ring of the
-// last 32 positions per layer (rollback after rejected draft tokens is free: positions index the ring).
-__kernel void conv_write(__global const float* BCx, int D, __global float* ring, int p0) {
-    int c = get_global_id(0);
-    int m = get_global_id(1);
-    if (c >= D) return;
-    __global const float* r = BCx + m * 3 * D;
-    ring[((p0 + m) & 31) * D + c] = r[c] * r[2 * D + c];
-}
-
-// y = C * causal depthwise conv width 7 over Bx (no bias): out[t] = sum_j w[c][j] * Bx[t - 6 + j]
-__kernel void conv_out(__global const float* BCx, int D, __global const float* ring, __global const float* w,
-                       __global float* Y, int p0) {
-    int c = get_global_id(0);
-    int m = get_global_id(1);
-    if (c >= D) return;
-    int p = p0 + m;
-    float s = 0.f;
-    for (int j = 0; j < 7; j++) {
-        int q = p - 6 + j;
-        if (q >= 0) s += w[c * 7 + j] * ring[(q & 31) * D + c];
-    }
-    Y[m * D + c] = BCx[m * 3 * D + D + c] * s;
-}
-
-// H [M, 2F] = w1 x | w3 x  ->  G [M, F] = silu(w1 x) * w3 x
-__kernel void silu_mul(__global const float* H, __global float* G, int F) {
-    int i = get_global_id(0);
-    int m = get_global_id(1);
-    if (i >= F) return;
-    float a = H[m * 2 * F + i];
-    float b = H[m * 2 * F + F + i];
-    G[m * F + i] = a / (1.f + exp(-a)) * b;
 }
 
 // Top-K per row of fp32 logits [rows, N]: K passes of an argmax that skips the ids already taken, ties to the

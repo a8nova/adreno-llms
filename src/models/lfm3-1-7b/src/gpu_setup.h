@@ -42,18 +42,17 @@ static void gpu_setup(const std::string& kernel_dir) {
     g_q4_src = read_file(kernel_dir + "/q4.cl");
     g_src = g_ops_src;
     cl_program po = build("");
-    k_rms = kern(po, "rmsnorm");
     k_qkrope = kern(po, "qk_norm_rope");
     k_attn = kern(po, "attention");
-    k_convw = kern(po, "conv_write");
-    k_convo = kern(po, "conv_out");
-    k_silu = kern(po, "silu_mul");
     k_topk = kern(po, "topk");
     g_src = g_q4_src;
     char o[32];
     snprintf(o, sizeof o, "-DMISC -DDOT=%d", g_dot);
     cl_program pq = build(o);
     k_quant = kern(pq, "quant_x");
+    k_nq = kern(pq, "norm_quant");
+    k_sq = kern(pq, "silu_quant");
+    k_cq = kern(pq, "conv_quant");
     k_embed = kern(pq, "embed");
     for (int v = 0; v < NMT; v++) {
         k_q4[v] = build_mm("mm_q4", SH_Q4[v], MTS[v]);

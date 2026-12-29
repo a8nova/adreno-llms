@@ -39,13 +39,8 @@ inline int dot16(uint4 a, uint4 b, int c) {
 #endif
 
 #ifdef MISC
-// X fp32 [M][ldx] -> Xq int8 [M][KB][32], Xs [M][KB] = (scale, scale * 8 * sum of the block)
-__kernel void quant_x(__global const float* restrict X, int ldx, int KB, __global uint4* restrict Xq,
-                      __global float2* restrict Xs) {
-    const int b = get_global_id(0), m = get_global_id(1);
-    if (b >= KB) return;
-    __global const float* x = X + (size_t)m * ldx + b * 32;
-    const float16 a = vload16(0, x), c = vload16(1, x);
+// One block of 32 activations -> int8, and (scale, scale * 8 * sum of the block)
+inline void quant_block(float16 a, float16 c, size_t o, __global uint4* restrict Xq, __global float2* restrict Xs) {
     const float16 v = fmax(fabs(a), fabs(c));
     const float8 v8 = fmax(v.lo, v.hi);
     const float4 v4 = fmax(v8.lo, v8.hi);
@@ -56,10 +51,89 @@ __kernel void quant_x(__global const float* restrict X, int ldx, int KB, __globa
     const short8 t8 = t.lo + t.hi;
     const short4 t4 = t8.lo + t8.hi;
     const int sum = (int)t4.x + t4.y + t4.z + t4.w;
-    const size_t o = (size_t)m * KB + b;
     Xq[2 * o] = as_uint4(qa);
     Xq[2 * o + 1] = as_uint4(qc);
     Xs[o] = (float2)(s, s * 8.f * (float)sum);
+}
+inline float sum16(float16 v) {
+    const float8 a = v.lo + v.hi;
+    const float4 b = a.lo + a.hi;
+    return b.x + b.y + b.z + b.w;
+}
+
+// X fp32 [M][ldx] -> Xq int8 [M][KB][32], Xs [M][KB]
+__kernel void quant_x(__global const float* restrict X, int ldx, int KB, __global uint4* restrict Xq,
+                      __global float2* restrict Xs) {
+    const int b = get_global_id(0), m = get_global_id(1);
+    if (b >= KB) return;
+    __global const float* x = X + (size_t)m * ldx + b * 32;
+    quant_block(vload16(0, x), vload16(1, x), (size_t)m * KB + b, Xq, Xs);
+}
+
+// The steps between two layers' matrix products in one pass per row (2048 values = 64 lanes x one block of 32):
+//   ADD:  R += rms_norm(O) * Wp          (sandwich post-norm and the residual)
+//   then: Xq = int8(rms_norm(R) * Wn)    (the next product's pre-norm; Lfm3RMSNorm: w * x * rsqrt(mean(x^2) + eps))
+__kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+void norm_quant(__global const float* restrict O, __global const float* restrict Wp, __global float* restrict R,
+                __global const float* restrict Wn, __global uint4* restrict Xq, __global float2* restrict Xs, int add,
+                int rrow, float eps) {
+    __local float red[64];
+    const int t = get_local_id(0), m = get_group_id(0);
+    __global float* r = R + (size_t)(m + rrow) * 2048 + t * 32;
+    float16 r0 = vload16(0, r), r1 = vload16(1, r);
+    if (add) {
+        __global const float* o = O + (size_t)m * 2048 + t * 32;
+        const float16 o0 = vload16(0, o), o1 = vload16(1, o);
+        red[t] = sum16(o0 * o0 + o1 * o1);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float s = 0.f;
+        for (int i = 0; i < 64; i += 16) s += sum16(vload16(0, red + i));
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const float inv = rsqrt(s / 2048.f + eps);
+        r0 += vload16(0, Wp + t * 32) * (o0 * inv);
+        r1 += vload16(1, Wp + t * 32) * (o1 * inv);
+        vstore16(r0, 0, r);
+        vstore16(r1, 1, r);
+    }
+    red[t] = sum16(r0 * r0 + r1 * r1);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float s = 0.f;
+    for (int i = 0; i < 64; i += 16) s += sum16(vload16(0, red + i));
+    const float inv = rsqrt(s / 2048.f + eps);
+    quant_block(vload16(0, Wn + t * 32) * (r0 * inv), vload16(1, Wn + t * 32) * (r1 * inv), (size_t)m * 64 + t, Xq, Xs);
+}
+
+// MLP gate: H [M][2F] = w1 x | w3 x  ->  int8(silu(w1 x) * w3 x)
+__kernel void silu_quant(__global const float* restrict H, int KB, __global uint4* restrict Xq, __global float2* restrict Xs) {
+    const int b = get_global_id(0), m = get_global_id(1);
+    __global const float* a = H + (size_t)m * KB * 64 + b * 32;
+    __global const float* c = a + KB * 32;
+    const float16 a0 = vload16(0, a), a1 = vload16(1, a);
+    quant_block(a0 / (1.f + exp(-a0)) * vload16(0, c), a1 / (1.f + exp(-a1)) * vload16(1, c), (size_t)m * KB + b, Xq, Xs);
+}
+
+// Lfm3ShortConv between its two products: BCx [M][3D] = B | C | x. Bx = B * x goes into a ring of the last 32
+// positions; the output is int8(C * sum_j w[c][j] * Bx[p - 6 + j]). Rows of this chunk are read from BCx, not from
+// the ring (they are being written in the same pass).
+__kernel void conv_quant(__global const float* restrict BCx, __global float* restrict ring, __global const float* restrict w,
+                         int p0, __global uint4* restrict Xq, __global float2* restrict Xs) {
+    const int b = get_global_id(0), m = get_global_id(1), p = p0 + m, D = 2048;
+    __global const float* r = BCx + (size_t)m * 3 * D + b * 32;
+    float y[32];
+    for (int i = 0; i < 32; i++) {
+        const int c = b * 32 + i;
+        float s = 0.f;
+        for (int j = 0; j < 7; j++) {
+            const int q = p - 6 + j, k = q - p0;
+            if (q < 0) continue;
+            __global const float* z = BCx + (size_t)max(k, 0) * 3 * D + c;
+            s += w[c * 7 + j] * (k >= 0 ? z[0] * z[2 * D] : ring[(q & 31) * D + c]);
+        }
+        y[i] = r[D + i] * s;
+    }
+    vstore16(vload16(0, r) * vload16(0, r + 2 * D), 0, ring + (p & 31) * D + b * 32);
+    vstore16(vload16(1, r) * vload16(1, r + 2 * D), 1, ring + (p & 31) * D + b * 32);
+    quant_block(vload16(0, y), vload16(1, y), (size_t)m * 64 + b, Xq, Xs);
 }
 
 // Y[m] = E[tok[m]], E int8 [N][D] with one fp16 scale per 16
