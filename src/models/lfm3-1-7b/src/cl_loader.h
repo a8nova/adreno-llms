@@ -11,7 +11,7 @@
     X(clCreateCommandQueue) X(clCreateBuffer) X(clReleaseMemObject) X(clCreateProgramWithSource)    \
     X(clCreateProgramWithBinary) X(clBuildProgram) X(clGetProgramBuildInfo) X(clGetProgramInfo)     \
     X(clCreateKernel) X(clWaitForEvents) X(clSetKernelArg) X(clEnqueueNDRangeKernel) X(clEnqueueWriteBuffer)           \
-    X(clEnqueueReadBuffer) X(clEnqueueCopyBuffer) X(clEnqueueCopyBufferRect) X(clEnqueueFillBuffer) X(clFinish) X(clFlush)     \
+    X(clEnqueueReadBuffer) X(clEnqueueCopyBuffer) X(clEnqueueFillBuffer) X(clFinish) X(clFlush)     \
     X(clGetEventProfilingInfo) X(clReleaseEvent) X(clReleaseKernel) X(clReleaseProgram)             \
     X(clReleaseCommandQueue) X(clReleaseContext) X(clGetKernelWorkGroupInfo) X(clCreateImage) X(clEnqueueMarkerWithWaitList) X(clGetMemObjectInfo)
 
