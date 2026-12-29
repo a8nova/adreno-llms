@@ -244,11 +244,13 @@ static bool g_use_mt[NMT] = {true, true, true, true};  // tune(): row counts wor
 static cl_kernel k_q4[NMT], k_i8[NMT], k_quant, k_nq, k_sq, k_cq, k_embed, k_qkrope, k_attn, k_topk, k_sample;
 static cl_mem g_xq, g_xs;                            // int8 activations of the current product
 static int g_dot = 0;
+static bool g_img = false;                           // read weights as textures (Adreno)
+static std::map<cl_mem, cl_mem> g_views;             // weight buffer -> its image
 static std::string g_ops_src, g_q4_src;
 
 static cl_kernel build_mm(const char* name, Shape s, int mt) {
     char o[160];
-    snprintf(o, sizeof o, "-DDOT=%d -DMT=%d -DLPR=%d -DRPL=%d -DWG=%d", g_dot, mt, s.lpr, s.rpl, s.wg);
+    snprintf(o, sizeof o, "-DIMG=%d -DDOT=%d -DMT=%d -DLPR=%d -DRPL=%d -DWG=%d", g_img ? 1 : 0, g_dot, mt, s.lpr, s.rpl, s.wg);
     g_src = g_q4_src;
     return kern(build(o), name);
 }
@@ -261,11 +263,29 @@ static void quant_x(cl_mem X, int K, int M, int ldx) {
     launch(k_quant, 2, g, nullptr, "quant x", M, K, 0);
 }
 
+static cl_mem view(cl_mem W) {
+    if (!g_img) return W;
+    cl_mem& v = g_views[W];
+    if (!v) {
+        size_t bytes = 0;
+        CK(p_clGetMemObjectInfo(W, CL_MEM_SIZE, sizeof bytes, &bytes, nullptr));
+        const cl_image_format f = {CL_RGBA, CL_UNSIGNED_INT32};
+        cl_image_desc d = {};
+        d.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+        d.image_width = bytes / 16;
+        d.buffer = W;
+        cl_int e;
+        v = p_clCreateImage(ctx, CL_MEM_READ_ONLY, &f, &d, nullptr, &e);
+        if (e != CL_SUCCESS) DIE("texture over %zu weight bytes failed: %d", bytes, e);
+    }
+    return v;
+}
+
 static void mm_run(cl_kernel k, Shape s, cl_mem W, cl_mem Sc, cl_mem Y, int K, int N, int mt, int ldy, int m0,
                    const char* name) {
     int KB = K / 32, per = s.wg / s.lpr * s.rpl, groups = (N + per - 1) / per;
     int gx = std::min(groups, 4096), gy = (groups + gx - 1) / gx, xoff = m0 * KB, yoff = m0 * ldy;
-    arg(k, 0, W); arg(k, 1, Sc); arg(k, 2, g_xq); arg(k, 3, g_xs); arg(k, 4, Y); arg(k, 5, KB); arg(k, 6, N);
+    arg(k, 0, view(W)); arg(k, 1, Sc); arg(k, 2, g_xq); arg(k, 3, g_xs); arg(k, 4, Y); arg(k, 5, KB); arg(k, 6, N);
     arg(k, 7, ldy); arg(k, 8, gx); arg(k, 9, xoff); arg(k, 10, yoff);
     size_t g[2] = {(size_t)gx * s.wg, (size_t)gy}, l[2] = {(size_t)s.wg, 1};
     launch(k, 2, g, l, name, mt, N, K);

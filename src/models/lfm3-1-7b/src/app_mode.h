@@ -13,6 +13,7 @@
 #include <poll.h>
 
 static const int FIRST_SPECIAL = 124893;   // ids from here on are control tokens
+static const int THINK_END = 124902;
 static const float MIN_P = 0.05f;
 static const int kStopByte = 0x18;
 typedef std::vector<std::pair<char, std::string>> Turns;
@@ -148,6 +149,8 @@ struct Chat {
         fflush(stderr);
         std::vector<uint8_t> flags(VOCAB, 0);
         for (int i : ids) if (i < FIRST_SPECIAL) flags[i] = 1;
+        // Of the control tokens a reply may only hold the end of turn, and the end of its thinking.
+        for (int i = FIRST_SPECIAL; i < VOCAB; i++) flags[i] = i == EOS || (g_think && i == THINK_END) ? 0 : 2;
         CK(p_clEnqueueWriteBuffer(q, seen, CL_TRUE, 0, VOCAB, flags.data(), 0, nullptr, nullptr));
 
         bool stopped = false;

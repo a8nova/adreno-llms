@@ -35,8 +35,9 @@ static void gpu_setup(const std::string& kernel_dir) {
     const std::string ext = dev_str(CL_DEVICE_EXTENSIONS);
     g_dot = ext.find("cl_arm_integer_dot_product_int8") != std::string::npos ? 1
             : ext.find("cl_khr_integer_dot_product") != std::string::npos    ? 2 : 0;
+    if (const char* d = getenv("LFM3_IMG")) g_img = atoi(d) != 0;
     if (const char* d = getenv("LFM3_DOT")) g_dot = atoi(d);
-    fprintf(stderr, "[gpu] %s, dot product %s\n", dev_str(CL_DEVICE_NAME).c_str(), g_dot == 1 ? "arm" : g_dot == 2 ? "khr" : "none");
+    fprintf(stderr, "[gpu] %s, dot product %s\n", dev_str(CL_DEVICE_NAME).c_str(), g_dot == 1 ? "arm" : g_dot == 2 ? "khr" : g_dot == 3 ? "qcom" : "none");
 
     g_ops_src = read_file(kernel_dir + "/ops.cl");
     g_q4_src = read_file(kernel_dir + "/q4.cl");
@@ -83,43 +84,46 @@ static void tune(const Weights& w) {
         cl_mem X = buf(8 * D * 4), Y = buf((size_t)VOCAB * 4 + 8 * 2 * FF * 4);
         float one = 0.5f;
         CK(p_clEnqueueFillBuffer(q, X, &one, 4, 0, 8 * D * 4, 0, nullptr, nullptr));
-        auto time_one = [&](bool i8, const char* wn, int N, Shape sh, int mt, cl_kernel& k) {
-            k = build_mm(i8 ? "mm_i8" : "mm_q4", sh, mt);
-            size_t kw = 0;
-            p_clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof kw, &kw, nullptr);
-            if (kw < (size_t)sh.wg) return 1e9;
-            quant_x(X, D, mt, D);
-            double best = 1e9;
-            for (int rep = 0; rep < 3; rep++) {
-                CK(p_clFinish(q));
-                const double t = now_ms();
-                for (int i = 0; i < 5; i++) mm_run(k, sh, w.get(wn), w.get(std::string(wn) + ".s"), Y, D, N, mt, N, 0, "tune");
-                CK(p_clFinish(q));
-                if (rep) best = std::min(best, (now_ms() - t) / 5 / mt);   // the first pass wakes the GPU up
+        // Best time per row of each candidate. The GPU raises its clock only under load, so it is kept busy first and
+        // the candidates take turns: a slow moment then hits all of them, not one.
+        auto pick = [&](bool i8, const char* wn, int N, int mt, Shape& out) {
+            const int NC = sizeof cand / sizeof *cand, reps = 8;
+            cl_kernel k[NC] = {};
+            double ms[NC];
+            for (int c = 0; c < NC; c++) {
+                ms[c] = 1e9;
+                if (cand[c].rpl * mt > 32) continue;
+                k[c] = build_mm(i8 ? "mm_i8" : "mm_q4", cand[c], mt);
+                size_t kw = 0;
+                p_clGetKernelWorkGroupInfo(k[c], dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof kw, &kw, nullptr);
+                if (kw < (size_t)cand[c].wg) { p_clReleaseKernel(k[c]); k[c] = nullptr; }
             }
-            return best;
+            quant_x(X, D, mt, D);
+            cl_mem W = w.get(wn), Sc = w.get(std::string(wn) + ".s");
+            for (int round = 0; round < 4; round++)   // round 0 only warms the GPU up
+                for (int c = 0; c < NC; c++) {
+                    if (!k[c]) continue;
+                    CK(p_clFinish(q));
+                    const double t = now_ms();
+                    const int n = i8 ? 2 : reps;
+                    for (int i = 0; i < n; i++) mm_run(k[c], cand[c], W, Sc, Y, D, N, mt, N, 0, "tune");
+                    CK(p_clFinish(q));
+                    if (round) ms[c] = std::min(ms[c], (now_ms() - t) / n / mt);
+                }
+            int best = 0;   // cand[0] is the one that is good on most GPUs: another has to be clearly faster
+            for (int c = 1; c < NC; c++) if (ms[c] < 0.95 * ms[best]) best = c;
+            for (cl_kernel x : k) if (x) p_clReleaseKernel(x);
+            out = cand[best];
+            return ms[best];
         };
         double per_row = 1e9;   // the fastest smaller row count so far
         for (int v = 0; v < NMT; v++) {
-            double best = 1e9;
-            for (Shape sh : cand) {
-                if (sh.rpl * MTS[v] > 32) continue;
-                cl_kernel k;
-                const double ms = time_one(false, "L0.w13", 2 * FF, sh, MTS[v], k);
-                p_clReleaseKernel(k);
-                if (ms < best) { best = ms; SH_Q4[v] = sh; }
-            }
+            const double best = pick(false, "L0.w13", 2 * FF, MTS[v], SH_Q4[v]);
             g_use_mt[v] = v == 0 || best < 0.95 * per_row;
             if (g_use_mt[v]) per_row = std::min(per_row, best);
             fprintf(stderr, "[tune] q4 rows=%d lpr=%d rpl=%d wg=%d %.3f ms/row%s\n", MTS[v], SH_Q4[v].lpr, SH_Q4[v].rpl, SH_Q4[v].wg, best, g_use_mt[v] ? "" : " (not used)");
         }
-        double best = 1e9;
-        for (Shape sh : cand) {
-            cl_kernel k;
-            const double ms = time_one(true, "embed", VOCAB, sh, 1, k);
-            p_clReleaseKernel(k);
-            if (ms < best) { best = ms; SH_I8[0] = sh; }
-        }
+        const double best = pick(true, "embed", VOCAB, 1, SH_I8[0]);
         fprintf(stderr, "[tune] i8 lpr=%d rpl=%d wg=%d %.3f ms, tuning took %.1f s\n", SH_I8[0].lpr, SH_I8[0].rpl, SH_I8[0].wg, best, (now_ms() - t0) / 1e3);
         p_clReleaseMemObject(X);
         p_clReleaseMemObject(Y);

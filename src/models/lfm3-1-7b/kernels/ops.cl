@@ -179,10 +179,10 @@ void topk(__global const float* L, int N, int ldl, int K, __global int* ids, __g
 // Next token on the GPU. seen[i] != 0: token i is already in the context, so its logit gets the repetition penalty
 // (Hugging Face's rule: divided when positive, multiplied when negative). temp 0: the largest logit. Otherwise an
 // exact draw from softmax(logit / temp) over the tokens within `cut` of the largest logit, by the Gumbel-max rule.
-// The chosen token is marked as seen (ids >= first_special never are: ending the reply is not a repetition).
+// seen[i] == 2: never chosen. The chosen token is marked as seen (ids >= first_special never are: ending the reply is not a repetition).
 inline float penal(__global const float* L, __global const uchar* seen, int i, float rep) {
     const float v = L[i];
-    return seen[i] ? (v > 0.f ? v / rep : v * rep) : v;
+    return seen[i] ? (seen[i] == 2 ? -INFINITY : v > 0.f ? v / rep : v * rep) : v;
 }
 inline uint mix32(uint h) {
     h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;

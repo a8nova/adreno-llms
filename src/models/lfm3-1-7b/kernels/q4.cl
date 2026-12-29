@@ -7,6 +7,8 @@
 // per block with the activation sum quant_x computes.
 //
 // Build options: DOT 1 cl_arm_integer_dot_product, 2 cl_khr_integer_dot_product, 0 none (16-bit products)
+//                3 cl_qcom_dot_product8
+//   IMG 1: the weights are read through the texture cache (image1d_buffer over the same memory)
 //   mm programs: WG work-group size, LPR lanes per row group, RPL rows per lane group, MT rows of X per call
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
@@ -21,6 +23,13 @@
 #elif DOT == 2
 #pragma OPENCL EXTENSION cl_khr_integer_dot_product : enable
 #define DOTA(a, b, c) ((c) + dot(as_char4(a), as_char4(b)))
+#endif
+
+#if DOT == 3
+#pragma OPENCL EXTENSION cl_qcom_dot_product8 : enable
+// signed x unsigned in the driver's own order is not documented alike everywhere: qcom_dot8_acc(a, b, c) takes both as
+// packed signed bytes on the drivers it was checked on; the first-run check in tune() falls back when it does not
+#define DOTA(a, b, c) qcom_dot8_acc((a), (b), (c))
 #endif
 
 #if DOT
@@ -144,6 +153,13 @@ __kernel void embed(__global const char* E, __global const half* S, __global con
 #endif
 
 #ifdef MT
+#if IMG
+#define WARG __read_only image1d_buffer_t W
+#define RW(i) read_imageui(W, (int)(i))
+#else
+#define WARG __global const uint4* restrict W
+#define RW(i) W[i]
+#endif
 // Every lane group (LPR lanes) owns RPL rows of W and all MT rows of X; its lanes take turns over the blocks, and one
 // barrier adds their partial sums. Y[m][n], n = row of W.
 #define REDUCE_AND_STORE                                                                                    \
@@ -175,7 +191,7 @@ __kernel void embed(__global const char* E, __global const half* S, __global con
     }
 
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
-void mm_q4(__global const uint4* restrict W, __global const half* restrict S, __global const uint4* restrict Xq,
+void mm_q4(WARG, __global const half* restrict S, __global const uint4* restrict Xq,
            __global const float2* restrict Xs, __global float* restrict Y, int KB, int N, int ldy, int gx, int xoff,
            int yoff) {
     ROWS
@@ -191,7 +207,7 @@ void mm_q4(__global const uint4* restrict W, __global const half* restrict S, __
             xs[m] = Xs[o];
         }
         for (int r = 0; r < RPL; r++) {
-            const uint4 w = W[ro[r] + b];
+            const uint4 w = RW(ro[r] + b);
             const float s = vload_half(ro[r] + b, S);
             const uint4 lo = w & 0x0f0f0f0fu, hi = (w >> 4) & 0x0f0f0f0fu;
             for (int m = 0; m < MT; m++) {
@@ -205,7 +221,7 @@ void mm_q4(__global const uint4* restrict W, __global const half* restrict S, __
 
 // Same product over the int8 table: 32 bytes per block, scales per 16 weights
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
-void mm_i8(__global const uint4* restrict W, __global const half* restrict S, __global const uint4* restrict Xq,
+void mm_i8(WARG, __global const half* restrict S, __global const uint4* restrict Xq,
            __global const float2* restrict Xs, __global float* restrict Y, int KB, int N, int ldy, int gx, int xoff,
            int yoff) {
     ROWS
@@ -221,7 +237,7 @@ void mm_i8(__global const uint4* restrict W, __global const half* restrict S, __
             xs[m] = Xs[o].x;
         }
         for (int r = 0; r < RPL; r++) {
-            const uint8 w = vload8(ro[r] + b, (__global const uint*)W);
+            const uint8 w = (uint8)(RW(2 * (ro[r] + b)), RW(2 * (ro[r] + b) + 1));
             const float2 s = vload_half2(ro[r] + b, S);
             for (int m = 0; m < MT; m++)
                 acc[r][m] = fma((float)dot16(w.lo, xl[m], 0) * s.x + (float)dot16(w.hi, xh[m], 0) * s.y, xs[m], acc[r][m]);
