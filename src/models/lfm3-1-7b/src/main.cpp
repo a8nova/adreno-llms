@@ -1,7 +1,8 @@
-// LFM3-1.7B Q4_0, OpenCL. Command-line modes (the app modes live in serve.cpp):
+// LFM3-1.7B Q4_0, OpenCL. Command-line modes (the app modes live in app_mode.h):
 //   lfm3_1_7b_inference --model-dir DIR --kernels DIR --prompt "..." [--max-new-tokens N] [--think]
 //   ... --score-tokens FILE.json --out FILE.json     top-10 tokens and logits after every position (reference check)
 //   ... --sweep                                      time every matrix-product shape, checked against the CPU
+#include "app_mode.h"
 #include "engine.h"
 #include "tokenizer.h"
 #include "gpu_setup.h"
@@ -98,6 +99,8 @@ static void sweep(Target& T) {
 }
 
 int main(int argc, char** argv) {
+    // The app calls it as <prompt> <maxTokens> ...; the development modes below start with a flag.
+    if (argc >= 3 && strncmp(argv[1], "--", 2) != 0) return app_main(argc, argv);
     std::string prompt, score_file, out_path, dir = ".", kernels = "kernels";
     int max_new = 96;
     bool think = false, do_sweep = false;
@@ -124,6 +127,7 @@ int main(int argc, char** argv) {
     size_t total = 0;
     load_blob(dir, "model.q4", T.w, total);
     T.alloc();
+    tune(T.w);
     CK(p_clFinish(q));
     fprintf(stderr, "[load] kernels %.0f ms, weights %.0f ms, %.2f GB\n", tk0 - t0, now_ms() - tk0, total / 1e9);
     if (do_sweep) { sweep(T); return 0; }
