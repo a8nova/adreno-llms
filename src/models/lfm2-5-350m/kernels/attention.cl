@@ -231,9 +231,13 @@ void gqa_attn_out_decode(__global const storage_t* scores,
   const int qh  = (int)get_group_id(0);
   const int lid = (int)get_local_id(0);
   const int D4  = head_dim >> 2;
-  const int TS  = DEC_WG / D4;
-  const int d4  = lid % D4;
-  const int sl  = lid / D4;
+  // Shifts, not / and %: with a signed divisor only known at run time, Mali-G715 drivers r51-r54 (Pixel 8 and 9 on
+  // Android 15 and 16) get this split wrong; the loop then never ends and the driver kills the queue (-36).
+  // D4 is a power of two (attention.cpp checks that it divides 128).
+  const int sh  = 31 - (int)clz(D4);
+  const int TS  = DEC_WG >> sh;
+  const int d4  = lid & (D4 - 1);
+  const int sl  = lid >> sh;
   const int kv_dim = num_kv_heads * head_dim;
   const int kvh = qh / (num_q_heads / num_kv_heads);
   const int sb  = qh * seq_k;
