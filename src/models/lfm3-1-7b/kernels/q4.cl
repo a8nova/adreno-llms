@@ -7,8 +7,7 @@
 // per block with the activation sum quant_x computes.
 //
 // Build options: DOT 1 cl_arm_integer_dot_product, 2 cl_khr_integer_dot_product, 0 none (16-bit products)
-//                3 cl_qcom_dot_product8
-//   IMG 1: the weights are read through the texture cache (image1d_buffer over the same memory)
+//                3 cl_khr_integer_dot_product, packed form (Adreno)
 //   mm programs: WG work-group size, LPR lanes per row group, RPL rows per lane group, MT rows of X per call
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
@@ -26,10 +25,8 @@
 #endif
 
 #if DOT == 3
-#pragma OPENCL EXTENSION cl_qcom_dot_product8 : enable
-// signed x unsigned in the driver's own order is not documented alike everywhere: qcom_dot8_acc(a, b, c) takes both as
-// packed signed bytes on the drivers it was checked on; the first-run check in tune() falls back when it does not
-#define DOTA(a, b, c) qcom_dot8_acc((a), (b), (c))
+#pragma OPENCL EXTENSION cl_khr_integer_dot_product : enable
+#define DOTA(a, b, c) dot_acc_sat_4x8packed_ss_int((a), (b), (c))
 #endif
 
 #if DOT
@@ -146,20 +143,19 @@ __kernel void conv_quant(__global const float* restrict BCx, __global float* res
 }
 
 // Y[m] = E[tok[m]], E int8 [N][D] with one fp16 scale per 16
+// TR 1: the table is in the "one lane per row" layout, blocks of 32 as [block][row], see tr_blocks.
 __kernel void embed(__global const char* E, __global const half* S, __global const int* tok, __global float* Y, int D) {
     const int d = get_global_id(0), m = get_global_id(1);
+#if TR
+    const size_t o = (size_t)(d / 32) * VOCAB + tok[m];
+    if (d < D) Y[m * D + d] = (float)E[o * 32 + d % 32] * vload_half(o * 2 + d % 32 / 16, S);
+#else
     if (d < D) Y[m * D + d] = (float)E[(size_t)tok[m] * D + d] * vload_half((size_t)tok[m] * (D / 16) + d / 16, S);
+#endif
 }
 #endif
 
 #ifdef MT
-#if IMG
-#define WARG __read_only image1d_buffer_t W
-#define RW(i) read_imageui(W, (int)(i))
-#else
-#define WARG __global const uint4* restrict W
-#define RW(i) W[i]
-#endif
 // Every lane group (LPR lanes) owns RPL rows of W and all MT rows of X; its lanes take turns over the blocks, and one
 // barrier adds their partial sums. Y[m][n], n = row of W.
 #define REDUCE_AND_STORE                                                                                    \
@@ -191,7 +187,7 @@ __kernel void embed(__global const char* E, __global const half* S, __global con
     }
 
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
-void mm_q4(WARG, __global const half* restrict S, __global const uint4* restrict Xq,
+void mm_q4(__global const uint4* restrict W, __global const half* restrict S, __global const uint4* restrict Xq,
            __global const float2* restrict Xs, __global float* restrict Y, int KB, int N, int ldy, int gx, int xoff,
            int yoff) {
     ROWS
@@ -207,7 +203,7 @@ void mm_q4(WARG, __global const half* restrict S, __global const uint4* restrict
             xs[m] = Xs[o];
         }
         for (int r = 0; r < RPL; r++) {
-            const uint4 w = RW(ro[r] + b);
+            const uint4 w = W[ro[r] + b];
             const float s = vload_half(ro[r] + b, S);
             const uint4 lo = w & 0x0f0f0f0fu, hi = (w >> 4) & 0x0f0f0f0fu;
             for (int m = 0; m < MT; m++) {
@@ -221,7 +217,7 @@ void mm_q4(WARG, __global const half* restrict S, __global const uint4* restrict
 
 // Same product over the int8 table: 32 bytes per block, scales per 16 weights
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
-void mm_i8(WARG, __global const half* restrict S, __global const uint4* restrict Xq,
+void mm_i8(__global const uint4* restrict W, __global const half* restrict S, __global const uint4* restrict Xq,
            __global const float2* restrict Xs, __global float* restrict Y, int KB, int N, int ldy, int gx, int xoff,
            int yoff) {
     ROWS
@@ -237,12 +233,80 @@ void mm_i8(WARG, __global const half* restrict S, __global const uint4* restrict
             xs[m] = Xs[o].x;
         }
         for (int r = 0; r < RPL; r++) {
-            const uint8 w = (uint8)(RW(2 * (ro[r] + b)), RW(2 * (ro[r] + b) + 1));
+            const uint8 w = vload8(ro[r] + b, (__global const uint*)W);
             const float2 s = vload_half2(ro[r] + b, S);
             for (int m = 0; m < MT; m++)
                 acc[r][m] = fma((float)dot16(w.lo, xl[m], 0) * s.x + (float)dot16(w.hi, xh[m], 0) * s.y, xs[m], acc[r][m]);
         }
     }
     REDUCE_AND_STORE
+}
+#endif
+
+// ---- Adreno: one lane per row of W. The weights of a block are stored for all rows next to each other, [KB][N]
+// instead of [N][KB], so the lanes of a wave read one run of memory. On Adreno 740 to 830 this reaches the speed of
+// plain reading; the layout above is 10 times slower there.
+
+// Reorders one tensor of BW-byte blocks; done once while loading.
+#ifdef BW
+#if BW == 2
+typedef ushort blk;
+#elif BW == 4
+typedef uint blk;
+#elif BW == 16
+typedef uint4 blk;
+#else
+typedef uint8 blk;
+#endif
+__kernel void tr_blocks(__global const blk* restrict A, __global blk* restrict B, int KB) {
+    const size_t n = get_global_id(0), b = get_global_id(1), N = get_global_size(0);
+    B[b * N + n] = A[n * KB + b];
+}
+#endif
+
+#ifdef RMT
+#define R1(X) X(0)
+#define R2(X) R1(X) X(1)
+#define R4(X) R2(X) X(2) X(3)
+#define R8(X) R4(X) X(4) X(5) X(6) X(7)
+#define CAT_(a, b) a##b
+#define CAT(a, b) CAT_(a, b)
+#define EACH_M CAT(R, RMT)
+#define ZERO(m) float a##m = 0.f;
+#define STORE(m) if (n < N) Y[yoff + (m) * ldy + n] = a##m;
+
+__kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+void row_q4(__global const uint4* restrict W, __global const half* restrict S, __global const uint4* restrict Xq,
+            __global const float2* restrict Xs, __global float* restrict Y, int KB, int N, int ldy, int xoff, int yoff) {
+    const int n = get_global_id(0), r = min(n, N - 1);
+    EACH_M(ZERO)
+    for (int b = 0; b < KB; b++) {
+        const size_t o = (size_t)b * N + r;
+        const uint4 w = W[o];
+        const float s = vload_half(o, S);
+        const uint4 lo = w & 0x0f0f0f0fu, hi = (w >> 4) & 0x0f0f0f0fu;
+#define STEP(m) { const int x = xoff + (m) * KB + b; const float2 xs = Xs[x]; \
+        a##m += s * ((float)dot16(hi, Xq[2 * x + 1], dot16(lo, Xq[2 * x], 0)) * xs.x - xs.y); }
+        EACH_M(STEP)
+#undef STEP
+    }
+    EACH_M(STORE)
+}
+
+__kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+void row_i8(__global const uint8* restrict W, __global const half* restrict S, __global const uint4* restrict Xq,
+            __global const float2* restrict Xs, __global float* restrict Y, int KB, int N, int ldy, int xoff, int yoff) {
+    const int n = get_global_id(0), r = min(n, N - 1);
+    EACH_M(ZERO)
+    for (int b = 0; b < KB; b++) {
+        const size_t o = (size_t)b * N + r;
+        const uint8 w = W[o];
+        const float2 s = vload_half2(o, S);
+#define STEP(m) { const int x = xoff + (m) * KB + b; \
+        a##m += ((float)dot16(w.lo, Xq[2 * x], 0) * s.x + (float)dot16(w.hi, Xq[2 * x + 1], 0) * s.y) * Xs[x].x; }
+        EACH_M(STEP)
+#undef STEP
+    }
+    EACH_M(STORE)
 }
 #endif

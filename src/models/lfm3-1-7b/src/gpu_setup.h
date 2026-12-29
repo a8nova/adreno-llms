@@ -22,6 +22,27 @@ static std::string dev_str(cl_device_info what) {
     return s;
 }
 
+// Adreno: a tensor of the file, [rows][blocks], in the order the row_* kernels read, [blocks][rows].
+static cl_mem reorder(const std::string& name, cl_mem m, size_t bytes) {
+    const std::string base = name.substr(0, name.size() - (name.size() > 2 && name.compare(name.size() - 2, 2, ".s") == 0 ? 2 : 0));
+    const std::string part = base.substr(base.find('.') + 1);
+    const bool scale = base != name, i8 = base == "embed";
+    if (!i8 && part != "in_proj" && part != "out_proj" && part != "qkvg" && part != "o_proj" && part != "w13" && part != "w2") return m;
+    const int bw = (scale ? 2 : 16) * (i8 ? 2 : 1), KB = (part == "w2" ? FF : D) / 32;
+    static std::map<int, cl_kernel> ks;
+    if (!ks[bw]) {
+        g_src = g_q4_src;
+        ks[bw] = kern(build("-DDOT=0 -DBW=" + std::to_string(bw)), "tr_blocks");
+    }
+    cl_mem out = buf(bytes);
+    arg(ks[bw], 0, m); arg(ks[bw], 1, out); arg(ks[bw], 2, KB);
+    size_t g[2] = {bytes / bw / KB, (size_t)KB};
+    launch(ks[bw], 2, g, nullptr, "reorder");
+    CK(p_clFinish(q));   // so that only one tensor at a time is in memory twice
+    p_clReleaseMemObject(m);
+    return out;
+}
+
 static void gpu_setup(const std::string& kernel_dir) {
     if (!cl_load()) exit(3);
     cl_platform_id plat;
@@ -35,9 +56,14 @@ static void gpu_setup(const std::string& kernel_dir) {
     const std::string ext = dev_str(CL_DEVICE_EXTENSIONS);
     g_dot = ext.find("cl_arm_integer_dot_product_int8") != std::string::npos ? 1
             : ext.find("cl_khr_integer_dot_product") != std::string::npos    ? 2 : 0;
-    if (const char* d = getenv("LFM3_IMG")) g_img = atoi(d) != 0;
+    g_rows = dev_str(CL_DEVICE_NAME).find("Adreno") != std::string::npos;
+    if (const char* d = getenv("LFM3_ROWS")) g_rows = atoi(d) != 0;
+    if (g_rows && g_dot == 2) {   // the packed functions, which this driver only offers to OpenCL C 3.0
+        g_dot = 3;
+        g_std = "-cl-std=CL3.0 ";
+    }
     if (const char* d = getenv("LFM3_DOT")) g_dot = atoi(d);
-    fprintf(stderr, "[gpu] %s, dot product %s\n", dev_str(CL_DEVICE_NAME).c_str(), g_dot == 1 ? "arm" : g_dot == 2 ? "khr" : g_dot == 3 ? "qcom" : "none");
+    fprintf(stderr, "[gpu] %s, %s, dot product %s\n", dev_str(CL_DEVICE_NAME).c_str(), g_rows ? "a lane per row" : "lanes share rows", g_dot == 1 ? "arm" : g_dot == 2 ? "khr" : g_dot == 3 ? "khr packed" : "none");
 
     g_ops_src = read_file(kernel_dir + "/ops.cl");
     g_q4_src = read_file(kernel_dir + "/q4.cl");
@@ -48,8 +74,8 @@ static void gpu_setup(const std::string& kernel_dir) {
     k_topk = kern(po, "topk");
     k_sample = kern(po, "sample");
     g_src = g_q4_src;
-    char o[32];
-    snprintf(o, sizeof o, "-DMISC -DDOT=%d", g_dot);
+    char o[80];
+    snprintf(o, sizeof o, "-DMISC -DDOT=%d -DTR=%d -DVOCAB=%d", g_dot, g_rows ? 1 : 0, VOCAB);
     cl_program pq = build(o);
     k_quant = kern(pq, "quant_x");
     k_nq = kern(pq, "norm_quant");
@@ -61,8 +87,9 @@ static void gpu_setup(const std::string& kernel_dir) {
 // Which kernel shape is fastest differs a lot between GPUs (and between driver versions of one GPU), so the first run
 // times a few on real weights and the choice is kept in the kernel cache directory. All shapes give the same results.
 static void tune(const Weights& w) {
-    static const Shape cand[] = {{8, 2, 64}, {4, 2, 64}, {2, 1, 64}, {16, 4, 64}, {64, 4, 64}, {4, 4, 128}};
-    const std::string sig = dev_str(CL_DEVICE_NAME) + "|" + dev_str(CL_DRIVER_VERSION) + "|" + std::to_string(fnv(g_q4_src));
+    std::vector<Shape> cand = {{8, 2, 64}, {4, 2, 64}, {2, 1, 64}, {16, 4, 64}, {64, 4, 64}, {4, 4, 128}};
+    if (g_rows) cand = {{1, 1, 64}};   // one shape; only the row counts are compared
+    const std::string sig = dev_str(CL_DEVICE_NAME) + "|" + dev_str(CL_DRIVER_VERSION) + "|" + std::to_string(fnv(g_q4_src)) + (g_rows ? "|rows" : "");
     const std::string path = g_cache_dir + "/tune.txt";
     const char* env = getenv("LFM3_TUNE");   // 0: the built-in shapes; 1: time again
     const int mode = env ? atoi(env) : -1;
@@ -87,13 +114,13 @@ static void tune(const Weights& w) {
         // Best time per row of each candidate. The GPU raises its clock only under load, so it is kept busy first and
         // the candidates take turns: a slow moment then hits all of them, not one.
         auto pick = [&](bool i8, const char* wn, int N, int mt, Shape& out) {
-            const int NC = sizeof cand / sizeof *cand, reps = 8;
-            cl_kernel k[NC] = {};
-            double ms[NC];
+            const int NC = (int)cand.size(), reps = 8;
+            std::vector<cl_kernel> k(NC);
+            std::vector<double> ms(NC);
             for (int c = 0; c < NC; c++) {
                 ms[c] = 1e9;
                 if (cand[c].rpl * mt > 32) continue;
-                k[c] = build_mm(i8 ? "mm_i8" : "mm_q4", cand[c], mt);
+                k[c] = build_mm(i8, cand[c], mt);
                 size_t kw = 0;
                 p_clGetKernelWorkGroupInfo(k[c], dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof kw, &kw, nullptr);
                 if (kw < (size_t)cand[c].wg) { p_clReleaseKernel(k[c]); k[c] = nullptr; }
@@ -138,7 +165,7 @@ static void tune(const Weights& w) {
         }
     }
     for (int v = 0; v < NMT; v++) {
-        k_q4[v] = build_mm("mm_q4", SH_Q4[v], MTS[v]);
-        k_i8[v] = build_mm("mm_i8", SH_I8[v], MTS[v]);
+        k_q4[v] = build_mm(false, SH_Q4[v], MTS[v]);
+        k_i8[v] = build_mm(true, SH_I8[v], MTS[v]);
     }
 }

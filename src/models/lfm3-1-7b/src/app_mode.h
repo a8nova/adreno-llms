@@ -149,8 +149,10 @@ struct Chat {
         fflush(stderr);
         std::vector<uint8_t> flags(VOCAB, 0);
         for (int i : ids) if (i < FIRST_SPECIAL) flags[i] = 1;
-        // Of the control tokens a reply may only hold the end of turn, and the end of its thinking.
-        for (int i = FIRST_SPECIAL; i < VOCAB; i++) flags[i] = i == EOS || (g_think && i == THINK_END) ? 0 : 2;
+        // Of the control tokens a reply may only hold the end of turn and the end of thinking. The second one also with
+        // thinking off: the model sometimes thinks anyway (its README says so), and without a way to end that it
+        // rambles to the token limit. The app moves the text before a lone </think> to the reasoning part.
+        for (int i = FIRST_SPECIAL; i < VOCAB; i++) flags[i] = i == EOS || i == THINK_END ? 0 : 2;
         CK(p_clEnqueueWriteBuffer(q, seen, CL_TRUE, 0, VOCAB, flags.data(), 0, nullptr, nullptr));
 
         bool stopped = false;
@@ -261,6 +263,7 @@ static int app_main(int argc, char** argv) {
     gpu_setup("kernels");
     print_banner();
     size_t total = 0;
+    if (g_rows) T.w.reorder = reorder;
     load_blob("weights", "model.q4", T.w, total);
     T.alloc();
     tune(T.w);
