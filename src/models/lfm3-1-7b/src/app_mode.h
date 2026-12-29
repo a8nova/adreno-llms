@@ -211,7 +211,7 @@ struct Chat {
             const int cur = id[n & 1];
             if (ahead) cached.push_back(cur);   // it has been read (queued) at position P + n
             if (cur == EOS) break;
-            const std::string piece = tk.decode({cur});
+            const std::string piece = tk.token_bytes(cur);   // raw: an emoji can be several tokens, the app joins the bytes
             fwrite(piece.data(), 1, piece.size(), stdout);
             fflush(stdout);
             if (!more) { n++; break; }
