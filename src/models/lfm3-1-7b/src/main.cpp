@@ -38,8 +38,9 @@ static void sweep(Target& T) {
     for (const Case& c : cs) {
         cl_mem W = T.w.get(c.n), Sc = T.w.get(std::string(c.n) + ".s");
         const int KB = c.K / 32, RN = 64, bw = c.i8 ? 32 : 16, sc = c.i8 ? 2 : 1;
-        std::vector<uint8_t> w((size_t)RN * KB * bw);
-        std::vector<__fp16> s((size_t)RN * KB * sc);
+        const size_t rows = g_rows ? c.N : RN;   // [KB][N]: the first rows are spread over the whole tensor
+        std::vector<uint8_t> w(rows * KB * bw);
+        std::vector<__fp16> s(rows * KB * sc);
         CK(p_clEnqueueReadBuffer(q, W, CL_TRUE, 0, w.size(), w.data(), 0, nullptr, nullptr));
         CK(p_clEnqueueReadBuffer(q, Sc, CL_TRUE, 0, s.size() * 2, s.data(), 0, nullptr, nullptr));
         std::vector<double> ref(RN);
@@ -48,7 +49,7 @@ static void sweep(Target& T) {
             double a = 0;
             for (int b = 0; b < KB; b++)
                 for (int j = 0; j < 32; j++) {
-                    size_t o = (size_t)n * KB + b;
+                    size_t o = g_rows ? (size_t)b * c.N + n : (size_t)n * KB + b;
                     double wv = c.i8 ? (int8_t)w[o * 32 + j] * (double)s[o * 2 + j / 16]
                                      : (((w[o * 16 + j % 16] >> (j < 16 ? 0 : 4)) & 15) - 8) * (double)s[o];
                     a += wv * x[b * 32 + j];
@@ -58,14 +59,14 @@ static void sweep(Target& T) {
         }
         for (int v = 0; v < NMT; v++) {
             const int M = MTS[v];
-            if (c.i8 && M > 1) continue;
+            if (c.i8 && M > 1 && !g_rows) continue;
             double best = 1e9;
             char bs[64] = "";
             for (Shape sh : {Shape{1, 1, 64}, Shape{1, 2, 64}, Shape{1, 4, 64}, Shape{2, 1, 64}, Shape{2, 2, 64}, Shape{2, 4, 64}, Shape{4, 1, 64},
                              Shape{4, 2, 64}, Shape{4, 4, 64}, Shape{8, 2, 64}, Shape{8, 4, 64}, Shape{16, 4, 64}, Shape{64, 4, 64},
                              Shape{1, 2, 32}, Shape{2, 2, 32}, Shape{4, 4, 128}, Shape{16, 4, 128}}) {
-                if (sh.rpl * M > 32 || sh.lpr > KB) continue;
-                cl_kernel k = build_mm(c.i8 ? "mm_i8" : "mm_q4", sh, M);
+                if (sh.rpl * M > 32 || sh.lpr > KB || (g_rows && (sh.lpr != 1 || sh.rpl != 1))) continue;
+                cl_kernel k = build_mm(c.i8, sh, M);
                 size_t kw = 0;
                 p_clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof kw, &kw, nullptr);
                 if (kw < (size_t)sh.wg) { p_clReleaseKernel(k); continue; }
@@ -125,6 +126,7 @@ int main(int argc, char** argv) {
     gpu_setup(kernels);
     double tk0 = now_ms();
     size_t total = 0;
+    if (g_rows) T.w.reorder = reorder;
     load_blob(dir, "model.q4", T.w, total);
     T.alloc();
     tune(T.w);
