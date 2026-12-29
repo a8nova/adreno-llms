@@ -175,3 +175,59 @@ void topk(__global const float* L, int N, int ldl, int K, __global int* ids, __g
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
+
+// Next token on the GPU. seen[i] != 0: token i is already in the context, so its logit gets the repetition penalty
+// (Hugging Face's rule: divided when positive, multiplied when negative). temp 0: the largest logit. Otherwise an
+// exact draw from softmax(logit / temp) over the tokens within `cut` of the largest logit, by the Gumbel-max rule.
+// The chosen token is marked as seen (ids >= first_special never are: ending the reply is not a repetition).
+inline float penal(__global const float* L, __global const uchar* seen, int i, float rep) {
+    const float v = L[i];
+    return seen[i] ? (v > 0.f ? v / rep : v * rep) : v;
+}
+inline uint mix32(uint h) {
+    h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+    return h;
+}
+__kernel __attribute__((reqd_work_group_size(TKW, 1, 1)))
+void sample(__global const float* L, int N, __global uchar* seen, float rep, float temp, float cut, uint seed,
+            int first_special, __global int* out) {
+    __local float bv[TKW];
+    __local int bi[TKW];
+    const int t = get_local_id(0);
+    float best = -INFINITY;
+    int bid = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            if (temp <= 0.f) break;
+            const float lim = bv[0] - cut;
+            best = -INFINITY;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (int i = t; i < N; i += TKW) {
+                const float v = penal(L, seen, i, rep);
+                if (v < lim) continue;
+                const float u = ((float)(mix32(mix32((uint)i * 0x9e3779b9u) ^ seed) >> 8) + 0.5f) * (1.f / 16777216.f);
+                const float g = v / temp - log(-log(u));
+                if (g > best) { best = g; bid = i; }
+            }
+        } else {
+            for (int i = t; i < N; i += TKW) {
+                const float v = penal(L, seen, i, rep);
+                if (v > best) { best = v; bid = i; }
+            }
+        }
+        bv[t] = best;
+        bi[t] = bid;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int s = TKW / 2; s > 0; s >>= 1) {
+            if (t < s && (bv[t + s] > bv[t] || (bv[t + s] == bv[t] && bi[t + s] < bi[t]))) {
+                bv[t] = bv[t + s];
+                bi[t] = bi[t + s];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    if (t == 0) {
+        out[0] = bi[0];
+        if (bi[0] < first_special) seen[bi[0]] = 1;
+    }
+}

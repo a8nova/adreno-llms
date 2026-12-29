@@ -84,6 +84,41 @@ static void launch(cl_kernel k, int dims, const size_t* gws, const size_t* lws, 
 template <typename T>
 static void arg(cl_kernel k, int i, const T& v) { CK(p_clSetKernelArg(k, i, sizeof(T), &v)); }
 
+// Hands the GPU over in pieces so the phone's screen can draw in between. Only with NNOPT_GPU_YIELD=1, which the Edgi
+// app sets. At most two pieces of 25 ms are queued: the screen waits no longer than for one drained piece of 50 ms
+// (gpu_pacer.h in the other engines), and the GPU has the next piece ready when one ends.
+struct Pacer {
+    bool on = getenv("NNOPT_GPU_YIELD") && atoi(getenv("NNOPT_GPU_YIELD"));
+    double budget = (getenv("NNOPT_GPU_YIELD_MS") ? atof(getenv("NNOPT_GPU_YIELD_MS")) : 50) / 2, last = 0, ms_per_row = 0.5;
+    double queued = 0, before = 0;   // rows (layer x token) in the piece being queued, and in the one before it
+    cl_event prev = nullptr;
+    void begin() {
+        if (prev) p_clReleaseEvent(prev);
+        prev = nullptr;
+        last = now_ms();
+        queued = before = 0;
+    }
+    void layer(int rows) {
+        if (!on) return;
+        queued += rows;
+        if (queued * ms_per_row < budget) return;
+        cl_event ev;
+        CK(p_clEnqueueMarkerWithWaitList(q, 0, nullptr, &ev));
+        CK(p_clFlush(q));
+        if (prev) {
+            CK(p_clWaitForEvents(1, &prev));
+            p_clReleaseEvent(prev);
+            const double t = now_ms(), per = (t - last) / before;   // the GPU ran `before` rows since the last wait
+            ms_per_row = 0.7 * ms_per_row + 0.3 * std::min(std::max(per, 0.005), 100.0);
+            last = t;
+        }
+        prev = ev;
+        before = queued;
+        queued = 0;
+    }
+};
+static Pacer g_pacer;
+
 static cl_mem buf(size_t bytes, const void* host = nullptr) {
     cl_int e;
     cl_mem m = p_clCreateBuffer(ctx, CL_MEM_READ_WRITE | (host ? CL_MEM_COPY_HOST_PTR : 0), bytes, (void*)host, &e);
@@ -205,7 +240,8 @@ static const int NMT = 4;
 static const int MTS[NMT] = {1, 2, 4, 8};            // rows of X per call; more rows run as several calls
 static Shape SH_Q4[NMT] = {{8, 2, 64}, {8, 2, 64}, {8, 2, 64}, {4, 2, 64}};
 static Shape SH_I8[NMT] = {{16, 4, 64}, {8, 2, 64}, {8, 2, 64}, {4, 2, 64}};
-static cl_kernel k_q4[NMT], k_i8[NMT], k_quant, k_nq, k_sq, k_cq, k_embed, k_qkrope, k_attn, k_topk;
+static bool g_use_mt[NMT] = {true, true, true, true};  // tune(): row counts worth using on this GPU
+static cl_kernel k_q4[NMT], k_i8[NMT], k_quant, k_nq, k_sq, k_cq, k_embed, k_qkrope, k_attn, k_topk, k_sample;
 static cl_mem g_xq, g_xs;                            // int8 activations of the current product
 static int g_dot = 0;
 static std::string g_ops_src, g_q4_src;
@@ -240,7 +276,7 @@ static void mm(const Weights& w, const char* wn, bool i8, cl_mem Y, int K, int N
     cl_mem W = w.get(wn), Sc = w.get(std::string(wn) + ".s");
     for (int m = 0; m < M;) {
         int v = NMT - 1;
-        while (MTS[v] > M - m) v--;
+        while (MTS[v] > M - m || (v && !g_use_mt[v])) v--;
         mm_run(i8 ? k_i8[v] : k_q4[v], i8 ? SH_I8[v] : SH_Q4[v], W, Sc, Y, K, N, MTS[v], ldy, m, name);
         m += MTS[v];
     }
@@ -353,6 +389,7 @@ struct Target {
             }
             P("w2", o, FF, D, "mlp w2");
             if ((i & 3) == 3) CK(p_clFlush(q));   // let the GPU start while the rest is being queued
+            g_pacer.layer(M);
         }
         if (lrow < M) {
             // only the rows whose logits are wanted: move their last product to the front of `o`
