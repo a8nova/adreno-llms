@@ -209,6 +209,7 @@ void DeviceModel::prefill(const int* tokens, int M, int pos0) {
         if (k_gemm_) run_gemm(W, x, out, N, K, Ntot, row_off, M);
         else         run_gemv_b(W, x, out, N, K, Ntot, row_off, M);
     };
+    auto piece_t0 = std::chrono::steady_clock::now();
     prof_.begin();
     run_gather_b(tok_embd_, xp_, M, H);
     prof_.end("p.gather");
@@ -263,7 +264,12 @@ void DeviceModel::prefill(const int* tokens, int M, int pos0) {
         mm(w.wd, gatep_, xb2p_, H, FF, H, 0);
         run_add(xp_, xb2p_, M * H);
         prof_.end("p.gemm_down");
-        if (pace_layers_) GpuPacer::get().checkpoint(q, "layer");
+        if (pace_layers_ && ((L + 1) % pace_every_ == 0 || L + 1 == m_.layers)) {   // one piece (read_prompt_pass)
+            clFinish(q);
+            const auto now = std::chrono::steady_clock::now();
+            GpuPacer::get().note_piece(std::chrono::duration<double, std::milli>(now - piece_t0).count());
+            piece_t0 = now;
+        }
     }
     // hand the LAST token's hidden state to the M=1 decode state
     CLCHECK(clEnqueueCopyBuffer(q, xp_, x_, (size_t)(M - 1) * H * ES, 0,
@@ -314,13 +320,18 @@ int DeviceModel::read_prompt(const int* tokens, int n, int pos0) {
 // One GEMM pass over up to pm_ prompt tokens (prefill()). Without the pacer (CLI, benchmarks) every
 // pass has pm_ tokens. In the app (NNOPT_GPU_YIELD=1) one layer of a pass must stay short enough for
 // the screen to get the GPU between layers: the first pass has 8 tokens, and each pass sizes the next
-// from its own measured time so that a layer takes about 2/3 of the pacer's budget (a 64-token layer
-// is ~20 ms on a Galaxy S26, but would be several hundred ms on an Adreno 620).
+// from its own measured time so that a layer takes at most about 2/3 of the pacer's budget; prefill()
+// drains after as many layers as fit in that time. A 64-token layer is ~15-30 ms on a Galaxy S26, but
+// would be several hundred ms on an Adreno 620, whose passes therefore get fewer tokens.
 int DeviceModel::read_prompt_pass(const int* tokens, int n, int pos0) {
     GpuPacer& gp = GpuPacer::get();
     const bool paced = gp.enabled();
     if (paced && !pass_timed_) pm_cur_ = std::min(pm_, 8);
     const int M = std::min(n, paced ? pm_cur_ : pm_);
+    const double target = gp.budget_ms() * 2.0 / 3.0;
+    // Layers per piece, aiming at 0.8 x budget. A drain costs a 64-token layer about its own run
+    // time on an S26 (GPU idle while the host wakes), so short layers share pieces.
+    pace_every_ = tok_layer_ms_ > 0 ? std::max(1, (int)(0.8 * gp.budget_ms() / (tok_layer_ms_ * M) + 0.5)) : 1;
     const auto t0 = std::chrono::steady_clock::now();
     pace_layers_ = paced;
     prefill(tokens, M, pos0);
@@ -328,10 +339,16 @@ int DeviceModel::read_prompt_pass(const int* tokens, int n, int pos0) {
     if (paced) {
         clFinish(ocl_.queue());
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        const double per_tok_layer = ms / ((double)M * m_.layers);
-        const int want = (int)(gp.budget_ms() * 2.0 / 3.0 / std::max(per_tok_layer, 1e-3));
-        pm_cur_ = std::max(1, std::min(pm_, want));
+        // A short last pass (the prompt's tail) says little about a full one: keep the size unless
+        // it ran over. Per-token cost falls as passes grow, so a layer well under target doubles.
+        const double layer_ms = ms / m_.layers;
+        if (M == pm_cur_ || layer_ms > target) {
+            tok_layer_ms_ = std::max(ms / ((double)M * m_.layers), 1e-3);
+            const int grow = layer_ms < target / 2 ? 2 * M : 1;
+            pm_cur_ = std::max(1, std::min(pm_, std::max(grow, (int)(target / tok_layer_ms_))));
+        }
         pass_timed_ = true;
+        gp.reset_clock();   // the pass's layers were reported as pieces (prefill); decode starts fresh
     }
     return M;
 }
@@ -434,24 +451,25 @@ void DeviceModel::build_programs(const std::string& kdir) {
     if ((want_pf || want_dec) && ES == 4 && m_.heads % m_.kv_heads == 0 &&
         m_.heads / m_.kv_heads <= 8 && m_.head_dim % 4 == 0) {
         if (const char* t = getenv("BONSAI_PF_TT")) pf_tt_ = std::max(1, std::min(8, atoi(t)));
-        const std::string aopts = kopts + " -DNREP=" + std::to_string(m_.heads / m_.kv_heads) +
-                                  " -DTT=" + std::to_string(pf_tt_);
-        cl_kernel ks = nullptr, ksm = nullptr, ko = nullptr, kd = nullptr;
-        if (cl_program pa2 = ocl_.build_program_from_file(kdir + "/attn_prefill.cl", aopts)) {
-            cl_int e1, e2, e3, e4;
-            ks = clCreateKernel(pa2, "pf_scores", &e1);
-            ksm = clCreateKernel(pa2, "pf_softmax", &e2);
-            ko = clCreateKernel(pa2, "pf_attn_out", &e3);
-            kd = clCreateKernel(pa2, "dec_attn_out", &e4);
-            if (e1 != CL_SUCCESS || e2 != CL_SUCCESS || e3 != CL_SUCCESS || e4 != CL_SUCCESS) ks = nullptr;
-        }
-        if (ks) {
-            k_pf_scores_ = ks; k_pf_softmax_ = ksm;
-            if (want_pf) k_pf_attnout_ = ko;
-            if (want_dec) k_dec_attnout_ = kd;
-        } else {
+        // tt tokens per thread: pf_tt_ for prompt passes (more K/V reuse), 1 for decode
+        auto build = [&](int tt, cl_kernel* sc, cl_kernel* sm, cl_kernel* out, const char* out_name) {
+            const std::string o = kopts + " -DNREP=" + std::to_string(m_.heads / m_.kv_heads) +
+                                  " -DTT=" + std::to_string(tt);
+            cl_program p = ocl_.build_program_from_file(kdir + "/attn_prefill.cl", o);
+            if (!p) return false;
+            cl_int e1, e2, e3;
+            cl_kernel a = clCreateKernel(p, "pf_scores", &e1), b = clCreateKernel(p, "pf_softmax", &e2),
+                      c = clCreateKernel(p, out_name, &e3);
+            if (e1 != CL_SUCCESS || e2 != CL_SUCCESS || e3 != CL_SUCCESS) return false;
+            *sc = a; *sm = b; *out = c;
+            return true;
+        };
+        if (want_pf && !build(pf_tt_, &k_pf_scores_, &k_pf_softmax_, &k_pf_attnout_, "pf_attn_out"))
+            k_pf_attnout_ = nullptr;
+        if (want_dec && !build(1, &k_dec_scores_, &k_dec_softmax_, &k_dec_attnout_, "dec_attn_out"))
+            k_dec_attnout_ = nullptr;
+        if ((want_pf && !k_pf_attnout_) || (want_dec && !k_dec_attnout_))
             fprintf(stderr, "[attn] attn_prefill.cl unavailable: attention.cl kernels\n");
-        }
     }
     fprintf(stderr, "[attn] prompt passes: %s, decode: %s\n", k_pf_attnout_ ? "attn_prefill.cl" : "attention.cl",
             k_dec_attnout_ ? "attn_prefill.cl" : "attention.cl");

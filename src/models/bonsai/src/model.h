@@ -174,14 +174,17 @@ class DeviceModel {
     int pm_ = 1;
     int pm_cur_ = 1;                 // paced (app) runs: tokens in the next pass, from the measured time
     bool pass_timed_ = false;        // pm_cur_ comes from a measured pass (kept across prompts)
+    double tok_layer_ms_ = 0;        // measured ms per token and layer of the last paced pass
+    int pace_every_ = 1;             // paced prompt pass: drain after this many layers
     int gemm_rn_ = 4, gemm_rm_ = 2, gemm_bf_ = 1;  // q1_gemm_r<rn>m<rm>, BF=<bf> (kernels/q1_gemm.cl)
     cl_kernel k_gemm_ = nullptr;
     // Prompt-pass attention (kernels/attn_prefill.cl), fp32 storage only; nullptr = attention.cl's
     cl_kernel k_pf_scores_ = nullptr, k_pf_softmax_ = nullptr, k_pf_attnout_ = nullptr;
-    cl_kernel k_dec_attnout_ = nullptr;   // decode attn-out of attn_prefill.cl (nullptr: attention.cl's)
-    int pf_tt_ = 2;
+    // decode attention of attn_prefill.cl, built with TT=1 (nullptr: attention.cl's)
+    cl_kernel k_dec_scores_ = nullptr, k_dec_softmax_ = nullptr, k_dec_attnout_ = nullptr;
+    int pf_tt_ = 4;   // prompt tokens per pf_scores / pf_attn_out thread
     void run_pf_attention(int L, int M, int pos0);
-    void run_attn_scores_softmax(cl_mem q, cl_mem kc, int M, int pos0);
+    void run_attn_scores_softmax(cl_kernel ksc, cl_kernel ksm, int tt, cl_mem q, cl_mem kc, int M, int pos0);
     void run_dec_attention(int L, int pos);
     void choose_prompt_pass(const std::string& path, const std::string& opts);
     void run_gemm(QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot, int row_off, int M);
