@@ -157,7 +157,8 @@ def main():
             b.add(L + "k_norm", "f32", g.f32(p + "attn_k_norm.weight"))
         q4(L + "w13", p + "ffn_gate.weight", p + "ffn_up.weight")
         q4(L + "w2", p + "ffn_down.weight")
-    print("layer types (0 conv, 1 full attention, 2 sliding window):", types)
+    if types != [0, 0, 1, 0, 2, 0, 1, 0, 2, 0, 1, 0, 2, 0, 1, 0, 2, 0, 1, 0, 2, 0, 1, 0]:   # LT in engine.h
+        raise SystemExit(f"layer types {types} are not the ones the engine is built for")
     r = g.f32("rope_freqs.weight")
     print("rope_freqs:", r[:3], "...", r[-3:], "(1 = rotated, huge = not)")
     left = set(g.t) - g.used

@@ -14,7 +14,7 @@
 #   pocket-tts  moonshine-tiny  depth-anything-v2-small  stable-audio-open-small
 #   functiongemma-270m-it  bonsai (Q1_0 1-bit; fetches 8B + 4B + 1.7B + tokenizer)
 #   bonsai-27b (Q1_0 1-bit VLM)  bonsai-2-5-27b (ternary Q2_0, 6.4 GB)
-#   magenta-realtime-2
+#   magenta-realtime-2  lfm3-1-7b (Q4_0, 1.1 GB)
 #
 # Per model, this fetches the base set the runtime needs:
 #   weights/model.fp16.bin
@@ -43,7 +43,7 @@ HF_BRANCH="${HF_BRANCH:-main}"
 HF_BASE="https://huggingface.co/${HF_REPO}/resolve/${HF_BRANCH}"
 
 
-MODELS=(granite-4-0-350m lfm2-5-350m lfm2-5-vl-450m smolvlm-256m-instruct mamba-130m mamba2-130m qwen2-5-0-5b smollm2-135m-instruct whisper-tiny kokoro-82m pocket-tts musicgen-small seamless-m4t-unity-small openvoice-v2 functiongemma-270m-it moonshine-tiny depth-anything-v2-small stable-audio-open-small bonsai bonsai-27b bonsai-2-5-27b magenta-realtime-2)
+MODELS=(granite-4-0-350m lfm2-5-350m lfm2-5-vl-450m smolvlm-256m-instruct mamba-130m mamba2-130m qwen2-5-0-5b smollm2-135m-instruct whisper-tiny kokoro-82m pocket-tts musicgen-small seamless-m4t-unity-small openvoice-v2 functiongemma-270m-it moonshine-tiny depth-anything-v2-small stable-audio-open-small bonsai bonsai-27b bonsai-2-5-27b magenta-realtime-2 lfm3-1-7b)
 BASE_FILES=(model.fp16.bin model.fp16.meta.json tokenizer.json tokenizer_vocab.bin)
 # whisper-tiny + moonshine-tiny (ASR), musicgen-small (text→music),
 # seamless-m4t-unity-small (speech translation) and functiongemma-270m-it
@@ -235,6 +235,20 @@ fetch_one() {
       curl --location --continue-at - --fail-with-body --progress-bar \
            --retry 3 --retry-delay 5 \
            --output "${weights_dir}/${f}" "${HF_BASE}/bonsai-2-5-27b-q2/${f}"
+    done
+    echo "    done — total $(du -sh "${weights_dir}" | awk '{print $1}')"
+    return 0
+  fi
+
+  # LFM3-1.7B: Liquid AI's Q4_0 release in this repo's own format, no model.fp16.*
+  if [ "${model}" = "lfm3-1-7b" ]; then
+    echo ">>> lfm3-1-7b (Q4_0, 1.1 GB)"
+    local f
+    for f in model.q4.bin model.q4.idx tokenizer.txt; do
+      echo "    ${f}"
+      curl --location --continue-at - --fail-with-body --progress-bar \
+           --retry 3 --retry-delay 5 \
+           --output "${weights_dir}/${f}" "${HF_BASE}/lfm3-1-7b-q4/${f}"
     done
     echo "    done — total $(du -sh "${weights_dir}" | awk '{print $1}')"
     return 0

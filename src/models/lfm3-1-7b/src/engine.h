@@ -185,9 +185,9 @@ static cl_program build(const std::string& own) {
         std::string tmp = std::string(path) + ".tmp";
         FILE* f = fopen(tmp.c_str(), "wb");
         if (f) {
-            fwrite(bin.data(), 1, sz, f);
-            fclose(f);
-            rename(tmp.c_str(), path);
+            const bool ok = fwrite(bin.data(), 1, sz, f) == sz;
+            if (fclose(f) == 0 && ok) rename(tmp.c_str(), path);
+            else unlink(tmp.c_str());   // no room: build it again next time
         }
     }
     return p;
@@ -226,7 +226,7 @@ static void load_blob(const std::string& dir, const std::string& stem, Weights& 
         if (sscanf(line, "%255s %7s %llu %llu", name, dt, &off, &nb) != 4) continue;
         if (off + nb > (unsigned long long)st.st_size) DIE("%s: tensor %s beyond the file", bin.c_str(), name);
         // map only this tensor (page-aligned window), copy it to the GPU, unmap: no full heap copy of the weights
-        size_t pg = off & ~(size_t)4095, len = off + nb - pg;
+        size_t pg = off & ~(size_t)(sysconf(_SC_PAGESIZE) - 1), len = off + nb - pg;   // 4 KB or 16 KB pages
         void* m = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, pg);
         if (m == MAP_FAILED) DIE("mmap %s failed", name);
         w.t[name] = buf(nb, (char*)m + (off - pg));
@@ -350,6 +350,7 @@ struct Target {
     // One causal forward of M (<= MAXM) tokens at positions p0..p0+M-1, token ids from `tokbuf`.
     // Logits (fp32) for rows [lrow, M) land in logits[0 .. M-lrow) when lrow < M.
     void forward(cl_mem tokbuf, int M, int p0, int lrow) {
+        if (p0 + M > MAXPOS) DIE("more than %d tokens", MAXPOS);
         {
             cl_kernel k = k_embed;
             int d = D;
