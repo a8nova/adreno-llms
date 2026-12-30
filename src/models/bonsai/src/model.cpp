@@ -381,13 +381,22 @@ void DeviceModel::print_topk() {
     }
 }
 
-// "QUALCOMM Adreno(TM) 830" -> 830; 0 for other GPUs.
-static int adreno_model(const char* name) {
-    const char* a = strstr(name, "Adreno");
-    if (!a) return 0;
-    while (*a && (*a < '0' || *a > '9')) ++a;
-    return atoi(a);
+// "QUALCOMM Adreno(TM) 830" -> 830; 0 for other GPUs. Adreno 6xx drivers name the device just
+// "QUALCOMM Adreno(TM)" and put the number in the version ("OpenCL 2.0 Adreno(TM) 650").
+static int adreno_model(cl_device_id dev) {
+    for (cl_device_info what : {CL_DEVICE_NAME, CL_DEVICE_VERSION}) {
+        char s[256] = {0};
+        clGetDeviceInfo(dev, what, sizeof(s) - 1, s, nullptr);
+        const char* a = strstr(s, "Adreno");
+        if (!a) continue;
+        while (*a && (*a < '0' || *a > '9')) ++a;
+        if (const int m = atoi(a)) return m;
+    }
+    return 0;
 }
+// Prompt passes and the new decode attention by default: Adreno 618 and newer (measured faster and
+// bit-exact on 619, 620, 650, 7xx, 8xx; slower on 610).
+static bool adreno_prompt_passes(cl_device_id dev) { return adreno_model(dev) >= 618; }
 
 void DeviceModel::build_programs(const std::string& kdir) {
     const char* kopts_env = getenv("BONSAI_KERNEL_OPTS");
@@ -452,10 +461,8 @@ void DeviceModel::build_programs(const std::string& kdir) {
     // GEMM is on (BONSAI_PF_ATTN=0: attention.cl's), and for decode on Adreno (BONSAI_DEC_ATTN=0/1).
     const char* pfa = getenv("BONSAI_PF_ATTN");
     const char* dea = getenv("BONSAI_DEC_ATTN");
-    char dname[256] = {0};
-    clGetDeviceInfo(ocl_.device(), CL_DEVICE_NAME, sizeof(dname) - 1, dname, nullptr);
     const bool want_pf = k_gemm_ && !(pfa && pfa[0] == '0');
-    const bool want_dec = dea ? dea[0] == '1' : adreno_model(dname) >= 700;
+    const bool want_dec = dea ? dea[0] == '1' : adreno_prompt_passes(ocl_.device());
     if ((want_pf || want_dec) && ES == 4 && m_.heads % m_.kv_heads == 0 &&
         m_.heads / m_.kv_heads <= 8 && m_.head_dim % 4 == 0) {
         if (const char* t = getenv("BONSAI_PF_TT")) pf_tt_ = std::max(1, std::min(8, atoi(t)));
@@ -485,13 +492,11 @@ void DeviceModel::build_programs(const std::string& kdir) {
 
 // Tokens per prompt pass. The GEMM reads each weight once per pass and needs fewer instructions per
 // weight and token than q1_gemv4, so a pass of 64 tokens costs a fraction of 64 single-token passes.
-// Default on for Adreno 7xx/8xx (measured: Galaxy S24, S25 Ultra, S26, S26+); older Adreno and other
-// GPUs keep one token per pass unless BONSAI_PREFILL_M asks (Mali reads prompts through its own
-// forward pass; on PowerVR GE8320 the GEMM was slower and not bit-exact).
+// Default on for Adreno 618 and newer (measured: Adreno 619, Pixel 5, Galaxy S20+, S24, S25 Ultra, S26,
+// S26+); Adreno 610 and older and other GPUs keep one token per pass unless BONSAI_PREFILL_M asks (Mali
+// reads prompts through its own forward pass; on PowerVR GE8320 the GEMM was slower and not bit-exact).
 void DeviceModel::choose_prompt_pass(const std::string& path, const std::string& opts) {
-    char name[256] = {0};
-    clGetDeviceInfo(ocl_.device(), CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
-    pm_ = adreno_model(name) >= 700 ? 64 : 1;
+    pm_ = adreno_prompt_passes(ocl_.device()) ? 64 : 1;
     if (const char* e = getenv("BONSAI_PREFILL_M")) pm_ = atoi(e);
     pm_ = std::max(1, std::min(128, pm_));
     if (kv4_) pm_ = 1;   // prefill() writes fp K/V rows; the 4-bit cache is filled token by token
