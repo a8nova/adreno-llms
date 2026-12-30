@@ -94,14 +94,16 @@ class DeviceModel {
     //            the device buffer — no host readback in the loop.
     int forward(int token, int pos, bool want_logits);
 
-    // Batched prefill: process M prompt tokens (<= M_MAX) in one pass —
-    // every weight is streamed ONCE for the whole chunk. Per-row GEMV math
-    // is byte-identical to v4's, so KV contents keep the token-exact gate.
+    // Batched prefill: process M prompt tokens (<= chunk_max()) in one pass. The matrix products
+    // run as one 1-bit GEMM per weight (kernels/q1_gemm.cl) with q1_gemv4's arithmetic, so the
+    // KV rows and the last hidden state are the same floats as M single-token forward() calls.
     void prefill(const int* tokens, int M, int pos0);
+    int chunk_max() const { return std::max(M_MAX, pm_); }
 
     // Read a prompt: tokens [0, n) at positions pos0.. , in the biggest passes this GPU has.
     // Returns how many it took (at least 1); stop between calls to react to the user.
     int read_prompt(const int* tokens, int n, int pos0);
+    int read_prompt_pass(const int* tokens, int n, int pos0);
 
     cl_command_queue queue() { return ocl_.queue(); }
 
@@ -167,6 +169,22 @@ class DeviceModel {
     int piece_layers_ = 4;           // layers per piece, from the measured time of a pass
     bool pace_layers_ = false;       // Adreno prompt with NNOPT_GPU_YIELD=1: GpuPacer checkpoint per layer
     int decode_split_ = 0;           // decode: drain every this many layers (0 = the token is one piece)
+    // Prompt reading in passes of up to pm_ tokens through the GEMM (1 = one token per forward(), as
+    // before). BONSAI_PREFILL_M sets it; the default depends on the GPU (choose_prompt_pass).
+    int pm_ = 1;
+    int pm_cur_ = 1;                 // paced (app) runs: tokens in the next pass, from the measured time
+    bool pass_timed_ = false;        // pm_cur_ comes from a measured pass (kept across prompts)
+    int gemm_rn_ = 4, gemm_rm_ = 2, gemm_bf_ = 1;  // q1_gemm_r<rn>m<rm>, BF=<bf> (kernels/q1_gemm.cl)
+    cl_kernel k_gemm_ = nullptr;
+    // Prompt-pass attention (kernels/attn_prefill.cl), fp32 storage only; nullptr = attention.cl's
+    cl_kernel k_pf_scores_ = nullptr, k_pf_softmax_ = nullptr, k_pf_attnout_ = nullptr;
+    cl_kernel k_dec_attnout_ = nullptr;   // decode attn-out of attn_prefill.cl (nullptr: attention.cl's)
+    int pf_tt_ = 2;
+    void run_pf_attention(int L, int M, int pos0);
+    void run_attn_scores_softmax(cl_mem q, cl_mem kc, int M, int pos0);
+    void run_dec_attention(int L, int pos);
+    void choose_prompt_pass(const std::string& path, const std::string& opts);
+    void run_gemm(QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot, int row_off, int M);
     void hand_over_piece();
 
     void build_programs(const std::string& kdir);
