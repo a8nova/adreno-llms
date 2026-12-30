@@ -381,6 +381,14 @@ void DeviceModel::print_topk() {
     }
 }
 
+// "QUALCOMM Adreno(TM) 830" -> 830; 0 for other GPUs.
+static int adreno_model(const char* name) {
+    const char* a = strstr(name, "Adreno");
+    if (!a) return 0;
+    while (*a && (*a < '0' || *a > '9')) ++a;
+    return atoi(a);
+}
+
 void DeviceModel::build_programs(const std::string& kdir) {
     const char* kopts_env = getenv("BONSAI_KERNEL_OPTS");
     std::string kopts = kopts_env ? kopts_env : "";
@@ -447,7 +455,7 @@ void DeviceModel::build_programs(const std::string& kdir) {
     char dname[256] = {0};
     clGetDeviceInfo(ocl_.device(), CL_DEVICE_NAME, sizeof(dname) - 1, dname, nullptr);
     const bool want_pf = k_gemm_ && !(pfa && pfa[0] == '0');
-    const bool want_dec = dea ? dea[0] == '1' : strstr(dname, "Adreno") != nullptr;
+    const bool want_dec = dea ? dea[0] == '1' : adreno_model(dname) >= 700;
     if ((want_pf || want_dec) && ES == 4 && m_.heads % m_.kv_heads == 0 &&
         m_.heads / m_.kv_heads <= 8 && m_.head_dim % 4 == 0) {
         if (const char* t = getenv("BONSAI_PF_TT")) pf_tt_ = std::max(1, std::min(8, atoi(t)));
@@ -477,12 +485,13 @@ void DeviceModel::build_programs(const std::string& kdir) {
 
 // Tokens per prompt pass. The GEMM reads each weight once per pass and needs fewer instructions per
 // weight and token than q1_gemv4, so a pass of 64 tokens costs a fraction of 64 single-token passes.
-// Default on for Adreno, where it was measured (Galaxy S25 Ultra / S26 / S26+); other GPUs keep one
-// token per pass unless BONSAI_PREFILL_M asks (Mali reads prompts through its own forward pass).
+// Default on for Adreno 7xx/8xx (measured: Galaxy S24, S25 Ultra, S26, S26+); older Adreno and other
+// GPUs keep one token per pass unless BONSAI_PREFILL_M asks (Mali reads prompts through its own
+// forward pass; on PowerVR GE8320 the GEMM was slower and not bit-exact).
 void DeviceModel::choose_prompt_pass(const std::string& path, const std::string& opts) {
     char name[256] = {0};
     clGetDeviceInfo(ocl_.device(), CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
-    pm_ = strstr(name, "Adreno") ? 64 : 1;
+    pm_ = adreno_model(name) >= 700 ? 64 : 1;
     if (const char* e = getenv("BONSAI_PREFILL_M")) pm_ = atoi(e);
     pm_ = std::max(1, std::min(128, pm_));
     if (kv4_) pm_ = 1;   // prefill() writes fp K/V rows; the 4-bit cache is filled token by token
