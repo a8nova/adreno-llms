@@ -107,6 +107,7 @@ struct Chat {
     cl_mem seen, snap[NL] = {};
     std::vector<int> cached;
     int snap_len = 0;
+    int ring_end = 0, snap_end = 0;   // one past the highest position ever written into the rings / their copy
     uint32_t seed;
 
     Chat(Target& t, Tokenizer& k) : T(t), tk(k) {
@@ -129,12 +130,16 @@ struct Chat {
         int keep = 0, lim = (int)std::min(cached.size(), ids.size() - 1);   // the last token is always read again
         while (keep < lim && cached[keep] == ids[keep]) keep++;
         const int reach = 32 - 6;   // ring slots minus the 6 past inputs a convolution needs
-        if ((int)cached.size() - keep > reach) {
-            if (snap_len > 0 && keep >= snap_len - reach) {
+        // A slot is lost once a position 32 further on was written, also by text that has been abandoned since:
+        // `ring_end` counts, not cached.size().
+        if (ring_end - keep > reach) {
+            const int back = std::min(keep, snap_len);
+            if (back > 0 && snap_end - back <= reach) {
                 copy_rings(false);
-                keep = std::min(keep, snap_len);
+                keep = back;
+                ring_end = snap_end;
             } else {
-                keep = 0;
+                keep = ring_end = 0;
             }
         }
         // The copy also holds the inputs after `keep`, which are no longer this conversation's: if this prompt is
@@ -165,6 +170,7 @@ struct Chat {
             const int M = std::min(MAXM, P - p0);
             CK(p_clEnqueueWriteBuffer(q, T.tok, CL_TRUE, 0, M * 4, &ids[p0], 0, nullptr, nullptr));
             T.forward(T.tok, M, p0, p0 + M == P ? M - 1 : M);
+            ring_end = std::max(ring_end, p0 + M);
             cached.insert(cached.end(), ids.begin() + p0, ids.begin() + p0 + M);
             p0 += M;
             if (now_ms() - last > 5000) {   // the app takes 180 s without output for a hang
@@ -181,6 +187,7 @@ struct Chat {
         }
         copy_rings(true);
         snap_len = P;
+        snap_end = ring_end;
 
         int id[2], n = 0;
         cl_event ev[2] = {};
@@ -204,7 +211,7 @@ struct Chat {
         int ahead = 0;
         for (;; n++) {
             const bool more = n + 1 < n_gen;
-            if (more) { T.forward(T.tok, 1, P + n, 0); ahead = 1; pick(n + 1); } else ahead = 0;
+            if (more) { T.forward(T.tok, 1, P + n, 0); ring_end = std::max(ring_end, P + n + 1); ahead = 1; pick(n + 1); } else ahead = 0;
             CK(p_clWaitForEvents(1, &ev[n & 1]));
             p_clReleaseEvent(ev[n & 1]);
             if (!n) t1 = now_ms();

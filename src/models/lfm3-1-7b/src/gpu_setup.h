@@ -159,8 +159,9 @@ static void tune(const Weights& w) {
                 fprintf(f, "%s\n", sig.c_str());
                 for (int v = 0; v < NMT; v++)
                     fprintf(f, "%d %d %d %d %d %d %d\n", SH_Q4[v].lpr, SH_Q4[v].rpl, SH_Q4[v].wg, g_use_mt[v] ? 1 : 0, SH_I8[v].lpr, SH_I8[v].rpl, SH_I8[v].wg);
-                fclose(f);
-                rename((path + ".tmp").c_str(), path.c_str());
+                const bool ok = !ferror(f);
+                if (fclose(f) == 0 && ok) rename((path + ".tmp").c_str(), path.c_str());
+                else unlink((path + ".tmp").c_str());
             }
         }
     }

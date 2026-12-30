@@ -63,6 +63,7 @@ Decode tok/s = warm 3-run median, greedy (`--temperature 0`), 32-token generatio
 | [LFM2.5-350M](src/models/lfm2-5-350m/) | fp16 | 350M | Hybrid conv+attn | 11.43 | 2.21 | 1666 | Liquid AI hybrid; 58% of texture ceiling |
 | [LFM2.5-350M](src/models/lfm2-5-350m/) | **int8** | 350M | Hybrid conv+attn | 13.67 | **0.81** | 1015 | +19.6% vs fp16 |
 | [LFM2.5-350M](src/models/lfm2-5-350m/) | **Q4** | 350M | Hybrid conv+attn | **14.54** | **0.79** | **719** | +27.2% vs fp16; ALU-bound nibble unpack |
+| [LFM3-1.7B](src/models/lfm3-1-7b/) | **Q4_0** | 1.7B | Hybrid conv+attn | 47 (Galaxy S25 Ultra) | 0.24 | 589 | 36 on Galaxy S24 Ultra, 21 on Pixel 8 Pro; int8 dot products, Snapdragon and Mali; Adreno 6xx is slow (4 to 11) and Adreno 610 does not run |
 | [Granite-4.0-350M](src/models/granite-4-0-350m/) | fp16 | 350M | Dense decoder + GQA | 10.19 | 2.41 | 2580 | IBM Granite (instruct); 71% of 10 GB/s ceiling |
 | [Qwen2.5-0.5B-Instruct](src/models/qwen2-5-0-5b/) | fp16 | 500M | LLaMA + GQA | 10.36 | 3.66 | 2720 | Largest fp16 model; 70% of 14 GB/s ceiling |
 | [Bonsai-8B](src/models/bonsai/) | **Q1_0** | 8B | Qwen3 + GQA (1-bit) | **1.96** | 7.15 | 2946 | Largest model in the repo; 1.125 bit/weight, never dequantized; token-exact vs llama.cpp; decode is ALU-issue-bound on the 1-bit unpack. 64-tok, measured 2026-07-18 |

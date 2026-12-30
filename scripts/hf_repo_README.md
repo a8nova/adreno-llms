@@ -38,6 +38,7 @@ Decode tok/s = 5-run warm median, fp16, greedy (`temperature=0, seed=42`), 32-to
 | `mamba-130m/model.fp16.bin` | [state-spaces/mamba-130m-hf](https://huggingface.co/state-spaces/mamba-130m-hf) | 130M | 22.15 | Apache 2.0 |
 | `smollm2-135m-instruct/model.fp16.bin` | [HuggingFaceTB/SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) | 135M | 14.57 | Apache 2.0 |
 | `lfm2-5-350m-instruct/model.fp16.bin` | [LiquidAI/LFM2.5-350M](https://huggingface.co/LiquidAI/LFM2.5-350M) | 350M | 10.20 | Liquid AI Open License |
+| `lfm3-1-7b-q4/model.q4.bin` | [LiquidAI/LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) | 1.7B | 47 on Galaxy S25 Ultra, 21 on Pixel 8 Pro | LFM Open License v1.0 (see the bundled LICENSE and NOTICE.txt) |
 | `qwen2-5-0-5b-instruct/model.fp16.bin` | [Qwen/Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) | 500M | 8.45 | Apache 2.0 |
 | `whisper-tiny/model.fp16.bin` | [openai/whisper-tiny](https://huggingface.co/openai/whisper-tiny) | 39M | ASR (see repo) | Apache 2.0 |
 | `kokoro-82m/model.fp16.bin` | [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) | 82M | TTS (see repo) | Apache 2.0 |
