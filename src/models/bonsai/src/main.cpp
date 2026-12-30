@@ -16,6 +16,7 @@
 #include "tokenizer.h"
 #ifdef BONSAI_OPENCL
 #include "model.h"
+#include "raw_serve.h"
 #endif
 
 #include <sys/stat.h>
@@ -297,12 +298,13 @@ static int edgi_main(int argc, char** argv) {
     std::string prompt = argv[1];
     int n_gen = atoi(argv[2]);
     if (n_gen <= 0) n_gen = 128;
-    bool chat = false, serve = false;
+    bool chat = false, serve = false, raw_mode = false;
     std::string system;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--chat") chat = true;
         else if (a == "--serve") serve = true;
+        else if (a == "--raw") raw_mode = true;
         else if (a == "--system" && i + 1 < argc) system = argv[++i];
         else if ((a == "--temperature" || a == "--top-k" || a == "--top-p" ||
                   a == "--repetition-penalty" || a == "--history") && i + 1 < argc) ++i;
@@ -318,6 +320,31 @@ static int edgi_main(int argc, char** argv) {
     const char* kd = getenv("BONSAI_KERNEL_DIR");
     DeviceModel model(nnb, ocl, kd ? kd : "kernels");
     if (const char* db = getenv("BONSAI_DEPTH_BENCH")) return depth_bench(model, ocl, tok, nnb.meta, db);
+
+    if (raw_mode) {
+        // RAW warm chat (Edgi assistant): the app sends the fully templated prompt. Protocol in
+        // raw_serve.h. Only RAW frames are accepted here; the GEN loop below is unchanged.
+        setvbuf(stdin, nullptr, _IONBF, 0);
+        struct DevAdapter {
+            DeviceModel& m;
+            void prompt_begin() { GpuPacer::get().begin(); }
+            int read_prompt(const int* t, int n, int pos) { return m.read_prompt(t, n, pos); }
+            void prompt_end() { m.drain(); GpuPacer::get().end("prompt", m.queue()); }
+            void forward(int t, int pos) { m.forward(t, pos, true); }
+            int read_token() { return m.read_token(); }
+            void pace(double ms) { m.pace_decode(ms); }
+        } dev{model};
+        fprintf(stderr, "SERVE_READY stop raw ctx=%d\n", DeviceModel::CTX_CAP); fflush(stderr);
+        std::vector<int> cached;   // token at each KV position, carried across requests
+        raw::Request rq;
+        while (raw::read_request(stdin, rq)) {
+            raw::Result r = raw::run(dev, tok, nnb.meta.eos, DeviceModel::CTX_CAP, rq, cached,
+                                     stop_requested, stdout);
+            raw::write_end(stdout, r);
+            emit_bench(r.prefill_s, (int)(r.prompt_tokens - r.reused), r.decode_s, r.produced);
+        }
+        return 0;
+    }
 
     if (serve) {
         // Warm REPL (ProcessEngine tryGenerateWarm): stay resident across
