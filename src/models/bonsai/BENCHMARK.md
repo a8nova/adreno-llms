@@ -75,7 +75,7 @@ Prompts used to be read one token at a time (the M_MAX=8 GEMV prefill above was 
 - **App pacing** (NNOPT_GPU_YIELD=1): the first pass has 8 tokens, later passes are sized from the
   measured time (a layer stays under ~2/3 of the 50 ms budget) and the queue is drained every few
   layers. Longest GPU piece measured: 51-59 ms (one-token reading: 50-95 ms).
-- Defaults: on for Adreno 7xx/8xx only (older Adreno not measured yet). Mali keeps its own 8-token forward pass; PowerVR and other GPUs read
+- Defaults: on for Adreno 618 and newer (6xx measured below; Adreno 610 is slower with it). Mali keeps its own 8-token forward pass; PowerVR and other GPUs read
   one token per pass (the GEMM was 7-10x slower than q1_gemv4 there and not bit-exact on GE8320).
   Env: BONSAI_PREFILL_M (1 = old path), BONSAI_GEMM_TILE=rn,rm,bf, BONSAI_PF_ATTN=0,
   BONSAI_DEC_ATTN=0/1, BONSAI_PF_TT. Missing kernel files fall back to the old path.
@@ -98,6 +98,24 @@ Without pacing (CLI) the same prompt reads in 15.0 s; a 128-token one in 0.73 s 
 Decode tok/s at depth (BONSAI_DEPTH_BENCH, 32 tokens): S26+ 18.6 / 9.6 / 7.1 / 4.9 -> 21.3 / 16.0 /
 12.4 / 11.3 at 0 / 512 / 1024 / 1536 tokens; S25 Ultra 22.9 / 11.6 / 8.4 / 6.0 -> 21.0 / 16.5 / 13.1 /
 11.2. Galaxy A16 (Mali-G57): unchanged, same replies and speed (prefill 10-12 tok/s, decode 7.5-8.8).
+
+Adreno 6xx (2026-12-30, Device Run, same build, prompts and method; paced, 4B, prompt tokens read /
+prefill tok/s / decode tok/s after that prompt, old engine -> new path forced on):
+
+| phone | 128 | 432 | 755 | 1132 | peak RSS |
+|---|---|---|---|---|---|
+| Galaxy S20+ (Adreno 650) | 6.1 -> 6.9 / 5.0 -> 4.6 | 4.8 -> 6.3 / 3.4 -> 4.0 | 3.8 -> 5.8 / 2.3 -> 3.7 | 2.9 -> 5.4 / 1.8 -> 3.5 | 1733 -> 1758 MB |
+| Pixel 5 (Adreno 620) | 3.0 -> 3.5 / 2.5 -> 2.9 | 2.5 -> 2.9 / 1.9 -> 2.6 | 1.9 -> 2.5 / 1.1 -> 2.4 | 1.5 -> 2.4 / 1.1 -> 2.2 | 1772 -> 1768 MB |
+| Adreno 619 (OPPO CPH2465, older build) | 3.1 -> 4.1 / 2.6 -> 2.8 | 2.7 -> 4.0 / 2.1 -> 2.6 | 2.3 -> 3.8 / 1.2 -> 2.3 | 1.8 -> 3.4 / 1.4 -> 2.1 | 1724 -> 1747 MB |
+| Xperia 10 II (Adreno 610) | 0.9 -> 0.6 / 0.8 -> 0.8 | 0.8 -> 0.6 / 0.7 -> 0.8 | 0.7 -> 0.6 / 0.5 -> 0.7 | 0.6 -> 0.5 / 0.5 -> 0.7 | 1312 -> 1322 MB |
+
+1,132-token prompt, time to first token: 385 s -> 208 s (S20+), 777 s -> 471 s (Pixel 5). Unpaced (CLI) the
+same prompt reads at 10.4 tok/s on the S20+ (old 3.2) and 3.4 on the Pixel 5 (old 1.7). Prompts under 30
+tokens read 10-20% slower (the first paced pass has 8 tokens): 0.3-1.5 s. Longest GPU piece paced:
+60 -> 54 ms (S20+), 83 -> 74 ms (Pixel 5). GEMM and attention checks: 0 differing floats on 610, 619,
+620, 650. Greedy replies byte-identical old / forced one-token / new on S20+ and Pixel 5 (8 checks, 4 perf
+prompts, two-turn KV reuse), on 619 and on 610 (perf prompts). Adreno 6xx drivers report the device as
+"QUALCOMM Adreno(TM)" with the number only in CL_DEVICE_VERSION, which adreno_model() now also reads.
 
 ## Bugs the token-exact gates caught (would have shipped silently)
 
