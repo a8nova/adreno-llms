@@ -15,7 +15,16 @@ adreno-llms is designed the opposite way, and that is the fundamental difference
 
 On paper this looks wasteful, and like a maintenance nightmare. It is a tradeoff, and one I'm willing to make, because it lets me add new models faster than any other open-source inference engine. It also fits how the engine is used: most developers will only pull one or two models from this repo, so they can take exactly what they need and nothing else.
 
-**Everything runs on the GPU.** The engine was first designed for older phones that have no NPU, and whose CPUs aren't powerful enough for these models. To this day the GPU wins on portability: I write the code once, and it runs on any phone with a GPU, which is every phone out there. NPUs are per-vendor work, which is a nightmare for developers.
+**Everything runs on the GPU.** The engine was first built for older and budget phones: they have no NPU an app can use, and their CPUs are too slow for these models. The GPU still wins on reach. I write each kernel once in OpenCL, and it runs on Adreno, Mali and PowerVR, which covers almost every Android phone.
+
+NPUs are per-vendor work, and it goes deeper than one SDK per vendor:
+
+- **Every chip maker has its own NPU and its own toolkit.** Qualcomm's QNN is a public download. MediaTek's NeuroPilot and Samsung's Exynos tools go to phone makers. Google's Tensor SDK is a sign-up beta for the Pixel 10 and 11 only. Google's LiteRT puts one API on top of several of them, but only for recent flagship chips.
+- **Models are compiled ahead of time for one NPU generation.** A model built for the Galaxy S26's NPU won't load on an S25. Every generation you support is another full build to compile, check for accuracy, test on a real phone and ship.
+- **NPUs want fixed shapes:** a set context length and set input sizes, decided when the model is compiled. That's a poor fit for chat, where the conversation keeps growing.
+- **Budget chips, which most Android phones use, usually have no NPU an app can reach at all.**
+
+So an NPU is a speed-up for some flagships, not a foundation. The GPU is the one processor every phone has that a single codebase can target.
 
 ## ✨ NEW: eight modalities on-device — Vision, Speech, Listening, Music, Translation, Voice cloning, Depth & Diffusion audio
 
