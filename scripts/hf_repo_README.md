@@ -48,6 +48,7 @@ Decode tok/s = 5-run warm median, fp16, greedy (`temperature=0, seed=42`), 32-to
 | `openvoice-v2/model.fp16.bin` | [myshell-ai/OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) | ~32M | voice cloning (see repo) | MIT |
 | `pocket-tts/model.fp16.bin` | [kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts) | ~100M | TTS (see repo) | see upstream (gated repo) |
 | `moonshine-tiny/model.fp16.bin` | [UsefulSensors/moonshine-tiny](https://huggingface.co/UsefulSensors/moonshine-tiny) | ~27M | streaming ASR (see repo) | MIT |
+| `tinyasr/model.fp16.bin` | [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) | 66M | 106× real time on Galaxy S25, 21× on Galaxy A16 | Apache-2.0 (see the bundled LICENSE) |
 | `depth-anything-v2-small/model.fp16.bin` | [depth-anything/Depth-Anything-V2-Small-hf](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf) | ~25M | depth estimation (see repo) | Apache 2.0 |
 | `stable-audio-open-small/model.fp16.bin` | [stabilityai/stable-audio-open-small](https://huggingface.co/stabilityai/stable-audio-open-small) | ~341M | text→audio (see repo) | Stability AI Community License |
 | `bonsai-2-5-27b-q2/model.tqb` | [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) | 27B | 9.33 (13.21 with `mtp.tqb`) on Adreno 840 (Galaxy S26+) | Apache 2.0 (Prism ML; see the bundled NOTICE.txt) |
