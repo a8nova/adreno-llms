@@ -44,7 +44,7 @@ static bool cl_load() {
     do {                                                                               \
         cl_int _e = (x);                                                               \
         if (_e != CL_SUCCESS) {                                                        \
-            fprintf(stderr, "OpenCL error %d at %s:%d: %s\n", _e, __FILE__, __LINE__, #x); \
+            fprintf(stderr, "OpenCL error %d at %s:%d: %s\n", _e, __FILE_NAME__, __LINE__, #x); \
             exit(3);                                                                   \
         }                                                                              \
     } while (0)
