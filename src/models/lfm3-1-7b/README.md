@@ -2,7 +2,7 @@
 
 Runs Liquid AI's `LFM3-1.7B-QAD-Q4_0.gguf` (LFM Open License v1.0) on phone GPUs with int8 dot-product OpenCL kernels.
 
-- `scripts/`: converter from the GGUF to `model.q4.bin` and `model.q4.idx`, and the build script
+- `scripts/`: converter from the GGUF to `model.q4.bin` and `model.q4.idx`; build, deploy and run scripts
 - `tokenizer.txt` is not made here: it comes with the weights (`scripts/fetch_weights.sh lfm3-1-7b` in the repo root)
 - `kernels/q4.cl`: Q4_0 and int8 matrix products; `kernels/ops.cl`: the rest, and token sampling
 - `src/app_mode.h`: the app's chat protocol (`<prompt> <max tokens> --chat`, `"" --chat --serve`)
