@@ -19,7 +19,7 @@
 #define NREP 4
 #endif
 #ifndef TT
-#define TT 2
+#define TT 4
 #endif
 
 // grid: dim0 = keys (lanes), dim1 = kv head * token groups of TT

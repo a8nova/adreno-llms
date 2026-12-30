@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
     for (int i = ai; i < argc; ++i) { int a, b; if (sscanf(argv[i], "%d,%d", &a, &b) == 2) cases.push_back({a, b}); }
     if (cases.empty()) cases = {{0, 64}, {900, 64}, {1500, 37}, {100, 1}, {1535, 1}};
     const std::string kd = getenv("KDIR") ? getenv("KDIR") : "kernels";
-    const int TT = getenv("TT") ? atoi(getenv("TT")) : 2;
+    const int TT = getenv("TT") ? atoi(getenv("TT")) : 4;   // the engine: 4 for prompt passes, 1 for decode
     cl_platform_id P; cl_int e; CK(clGetPlatformIDs(1, &P, nullptr), "plat");
     CK(clGetDeviceIDs(P, CL_DEVICE_TYPE_GPU, 1, &D, nullptr), "dev");
     C = clCreateContext(nullptr, 1, &D, nullptr, nullptr, &e); CK(e, "ctx");

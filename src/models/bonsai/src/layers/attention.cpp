@@ -163,30 +163,31 @@ void DeviceModel::run_attnout(cl_mem vc, int NH, int KH, int D) {
                                    nullptr, 0, nullptr, kprof_.next(k_attnout_)), "attnout");
 }
 
-// attn_prefill.cl scores + softmax for M tokens at positions pos0.. (M = 1: one decode token).
-void DeviceModel::run_attn_scores_softmax(cl_mem qb, cl_mem kc, int M, int pos0) {
+// attn_prefill.cl scores + softmax for M tokens at positions pos0.. (M = 1: one decode token), with
+// the kernels of the program built for tt tokens per thread.
+void DeviceModel::run_attn_scores_softmax(cl_kernel ksc, cl_kernel ksm, int tt, cl_mem qb, cl_mem kc, int M, int pos0) {
     const int NH = m_.heads, KH = m_.kv_heads, D = m_.head_dim, S = pos0 + M;
     const float scale = 1.0f / sqrtf((float)D);
-    const size_t groups = (size_t)KH * ((M + pf_tt_ - 1) / pf_tt_);
+    const size_t groups = (size_t)KH * ((M + tt - 1) / tt);
     int a = 0;
-    arg(k_pf_scores_, a++, sizeof(cl_mem), &qb, "ps.q");
-    arg(k_pf_scores_, a++, sizeof(cl_mem), &kc, "ps.k");
-    arg(k_pf_scores_, a++, sizeof(cl_mem), &scores_, "ps.s");
-    arg(k_pf_scores_, a++, sizeof(int), &pos0, "ps.p0");
-    arg(k_pf_scores_, a++, sizeof(int), &M, "ps.M");
-    arg(k_pf_scores_, a++, sizeof(int), &NH, "ps.nh");
-    arg(k_pf_scores_, a++, sizeof(int), &KH, "ps.kh");
-    arg(k_pf_scores_, a++, sizeof(int), &D, "ps.d");
-    arg(k_pf_scores_, a++, sizeof(float), &scale, "ps.sc");
+    arg(ksc, a++, sizeof(cl_mem), &qb, "ps.q");
+    arg(ksc, a++, sizeof(cl_mem), &kc, "ps.k");
+    arg(ksc, a++, sizeof(cl_mem), &scores_, "ps.s");
+    arg(ksc, a++, sizeof(int), &pos0, "ps.p0");
+    arg(ksc, a++, sizeof(int), &M, "ps.M");
+    arg(ksc, a++, sizeof(int), &NH, "ps.nh");
+    arg(ksc, a++, sizeof(int), &KH, "ps.kh");
+    arg(ksc, a++, sizeof(int), &D, "ps.d");
+    arg(ksc, a++, sizeof(float), &scale, "ps.sc");
     size_t g[2] = {((size_t)S + 63) / 64 * 64, groups}, l[2] = {64, 1};
-    CLCHECK(clEnqueueNDRangeKernel(ocl_.queue(), k_pf_scores_, 2, nullptr, g, l, 0, nullptr,
-                                   kprof_.next(k_pf_scores_)), "pf_scores");
+    CLCHECK(clEnqueueNDRangeKernel(ocl_.queue(), ksc, 2, nullptr, g, l, 0, nullptr,
+                                   kprof_.next(ksc)), "pf_scores");
     prof_.end(M > 1 ? "p.scores" : "scores");
     prof_.begin();
     a = 0;
-    arg(k_pf_softmax_, a++, sizeof(cl_mem), &scores_, "px.s");
-    arg(k_pf_softmax_, a++, sizeof(int), &S, "px.S");
-    run1(k_pf_softmax_, (size_t)NH * M * 64, 64, "pf_softmax");
+    arg(ksm, a++, sizeof(cl_mem), &scores_, "px.s");
+    arg(ksm, a++, sizeof(int), &S, "px.S");
+    run1(ksm, (size_t)NH * M * 64, 64, "pf_softmax");
     prof_.end(M > 1 ? "p.softmax" : "softmax");
     prof_.begin();
 }
@@ -195,7 +196,7 @@ void DeviceModel::run_attn_scores_softmax(cl_mem qb, cl_mem kc, int M, int pos0)
 // a pass at positions pos0.., same per-element arithmetic as the decode kernels.
 void DeviceModel::run_pf_attention(int L, int M, int pos0) {
     const int NH = m_.heads, KH = m_.kv_heads, D = m_.head_dim;
-    run_attn_scores_softmax(qp_, kcache_[L], M, pos0);
+    run_attn_scores_softmax(k_pf_scores_, k_pf_softmax_, pf_tt_, qp_, kcache_[L], M, pos0);
     const size_t groups = (size_t)KH * ((M + pf_tt_ - 1) / pf_tt_);
     int a = 0;
     arg(k_pf_attnout_, a++, sizeof(cl_mem), &scores_, "po.s");
@@ -216,7 +217,7 @@ void DeviceModel::run_pf_attention(int L, int M, int pos0) {
 // per-element arithmetic as gqa_attn_scores / gqa_softmax / gqa_attn_out.
 void DeviceModel::run_dec_attention(int L, int pos) {
     const int KH = m_.kv_heads, D = m_.head_dim, S = pos + 1;
-    run_attn_scores_softmax(qv_, kcache_[L], 1, pos);
+    run_attn_scores_softmax(k_dec_scores_, k_dec_softmax_, 1, qv_, kcache_[L], 1, pos);
     int a = 0;
     arg(k_dec_attnout_, a++, sizeof(cl_mem), &scores_, "do.s");
     arg(k_dec_attnout_, a++, sizeof(cl_mem), &vcache_[L], "do.v");
