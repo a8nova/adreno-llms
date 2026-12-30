@@ -52,6 +52,7 @@ jobs:
           - smollm2-135m-instruct
           - smolvlm-256m-instruct
           - stable-audio-open-small
+          - tinyasr
           - whisper-tiny
     steps:
       - uses: actions/checkout@v4
@@ -79,7 +80,7 @@ jobs:
         run: |
           m="${{ matrix.model }}"
           case "$m" in
-            bonsai|bonsai-27b|bonsai-2-5-27b|lfm3-1-7b)
+            bonsai|bonsai-27b|bonsai-2-5-27b|lfm3-1-7b|tinyasr)
               bin=$(find "src/models/$m/build" -maxdepth 1 -type f -name '*_inference' | head -1) ;;
             *)
               bin=$(find "src/models/$m/build/fp16" -maxdepth 1 -type f -name '*_inference_fp16' | head -1) ;;
