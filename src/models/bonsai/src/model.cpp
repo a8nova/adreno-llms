@@ -82,7 +82,7 @@ DeviceModel::DeviceModel(const Nnb& nnb, OpenCLContext& ocl, const std::string& 
 DeviceModel::~DeviceModel() { prof_.dump(); }
 
 // Grant BONSAI_CTX only while weights + scratch + the whole KV cache still fit in global memory.
-// Each token costs a K and a V row in every layer, M_MAX scores per head and a rope row. Never
+// Each token costs a K and a V row in every layer, chunk_max() scores per head and a rope row. Never
 // below 2048: that is what every device ran before this existed, so it is not a new failure mode.
 void DeviceModel::choose_context() {
     cl_ulong gmem = 0;
@@ -91,7 +91,7 @@ void DeviceModel::choose_context() {
     const bool kv4 = getenv("BONSAI_KV4") != nullptr;
     const double grp = mali_fwd_ ? m_.head_dim * 2.0 : kv4 ? (2.0 + m_.head_dim / 2.0) : (double)m_.head_dim * ES;
     const double per_tok = (double)m_.layers * 2 * m_.kv_heads * grp +
-                           (double)m_.heads * (mali_fwd_ ? mali_mb_ : M_MAX) * ES + (double)m_.head_dim * 2 * 4;
+                           (double)m_.heads * (mali_fwd_ ? mali_mb_ : chunk_max()) * ES + (double)m_.head_dim * 2 * 4;
     const double margin = 512.0 * 1048576.0;   // scratch, logits, prefill buffers, driver
     const double spare = (double)gmem - weights - margin;
     const int fit = spare > 0 ? (int)(spare / per_tok) & ~255 : 0;
@@ -151,9 +151,13 @@ int DeviceModel::forward(int token, int pos, bool want_logits) {
                                         kvb, 0, nullptr, nullptr), "kcpy");
             CLCHECK(clEnqueueCopyBuffer(q, vv_, vcache_[L], 0, pos * kvb,
                                         kvb, 0, nullptr, nullptr), "vcpy");
-            run_scores(qv_, kcache_[L], NH, KH, D, pos + 1);
-            run_softmax(NH, pos + 1);
-            run_attnout(vcache_[L], NH, KH, D);
+            if (k_dec_attnout_ && !attn2_.any()) {
+                run_dec_attention(L, pos);
+            } else {
+                run_scores(qv_, kcache_[L], NH, KH, D, pos + 1);
+                run_softmax(NH, pos + 1);
+                run_attnout(vcache_[L], NH, KH, D);
+            }
         }
         prof_.end("attention");
         prof_.begin();
@@ -188,7 +192,7 @@ int DeviceModel::forward(int token, int pos, bool want_logits) {
 }
 
 void DeviceModel::prefill(const int* tokens, int M, int pos0) {
-    if (pos0 + M > CTX_CAP) {
+    if (pos0 + M > CTX_CAP || M > chunk_max()) {
         fprintf(stderr, "FATAL: prefill past KV cap\n");
         exit(3);
     }
@@ -200,37 +204,66 @@ void DeviceModel::prefill(const int* tokens, int M, int pos0) {
                                  nullptr, nullptr), "p.counter");
     CLCHECK(clEnqueueWriteBuffer(q, tokbuf_, CL_TRUE, 0, M * 4, tokens,
                                  0, nullptr, nullptr), "p.toks");
+    // GEMM when built; the M_MAX GEMV (q1_gemv_b) otherwise
+    auto mm = [&](QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot, int row_off) {
+        if (k_gemm_) run_gemm(W, x, out, N, K, Ntot, row_off, M);
+        else         run_gemv_b(W, x, out, N, K, Ntot, row_off, M);
+    };
+    prof_.begin();
     run_gather_b(tok_embd_, xp_, M, H);
+    prof_.end("p.gather");
     for (int L = 0; L < m_.layers; ++L) {
         LayerW& w = lw_[L];
+        prof_.begin();
         run_rms(xp_, w.attn_norm, xbp_, M, H);
         run_xsum_b(xbp_, H, M);
-        run_gemv_b(w.wqkv, xbp_, qp_, NH * D, H, (NH + 2 * KH) * D, 0, M);
-        run_gemv_b(w.wqkv, xbp_, kp_, KH * D, H, (NH + 2 * KH) * D, NH * D, M);
-        run_gemv_b(w.wqkv, xbp_, vp_, KH * D, H, (NH + 2 * KH) * D,
-                   (NH + KH) * D, M);
+        prof_.end("p.norm+xsum");
+        prof_.begin();
+        mm(w.wqkv, xbp_, qp_, NH * D, H, (NH + 2 * KH) * D, 0);
+        mm(w.wqkv, xbp_, kp_, KH * D, H, (NH + 2 * KH) * D, NH * D);
+        mm(w.wqkv, xbp_, vp_, KH * D, H, (NH + 2 * KH) * D, (NH + KH) * D);
+        prof_.end("p.gemm_qkv");
+        prof_.begin();
         run_rms(qp_, w.q_norm, qp_, M * NH, D);
         run_rms(kp_, w.k_norm, kp_, M * KH, D);
         run_rope_m(qp_, kp_, NH, KH, D, M);
+        prof_.end("p.qknorm+rope");
+        prof_.begin();
         const size_t kvrow = (size_t)KH * D * ES;
         CLCHECK(clEnqueueCopyBuffer(q, kp_, kcache_[L], 0, pos0 * kvrow,
                                     M * kvrow, 0, nullptr, nullptr), "p.k");
         CLCHECK(clEnqueueCopyBuffer(q, vp_, vcache_[L], 0, pos0 * kvrow,
                                     M * kvrow, 0, nullptr, nullptr), "p.v");
-        run_scores_m(qp_, kcache_[L], NH, KH, D, M, pos0 + M);
-        run_softmax_m(NH, M);
-        run_attnout_m(vcache_[L], NH, KH, D, M);
+        if (k_pf_attnout_) {
+            run_pf_attention(L, M, pos0);
+        } else {
+            run_scores_m(qp_, kcache_[L], NH, KH, D, M, pos0 + M);
+            prof_.end("p.scores");
+            prof_.begin();
+            run_softmax_m(NH, M);
+            prof_.end("p.softmax");
+            prof_.begin();
+            run_attnout_m(vcache_[L], NH, KH, D, M);
+        }
+        prof_.end("p.attnout");
+        prof_.begin();
         run_xsum_b(attp_, NH * D, M);
-        run_gemv_b(w.wo, attp_, xb2p_, H, NH * D, H, 0, M);  // K = attn out dim
+        mm(w.wo, attp_, xb2p_, H, NH * D, H, 0);  // K = attn out dim
         run_add(xp_, xb2p_, M * H);
+        prof_.end("p.gemm_o");
+        prof_.begin();
         run_rms(xp_, w.ffn_norm, xbp_, M, H);
         run_xsum_b(xbp_, H, M);
-        run_gemv_b(w.wgu, xbp_, gatep_, FF, H, 2 * FF, 0, M);
-        run_gemv_b(w.wgu, xbp_, upp_, FF, H, 2 * FF, FF, M);
+        mm(w.wgu, xbp_, gatep_, FF, H, 2 * FF, 0);
+        mm(w.wgu, xbp_, upp_, FF, H, 2 * FF, FF);
+        prof_.end("p.gemm_gateup");
+        prof_.begin();
         run_swiglu(gatep_, upp_, M * FF);
         run_xsum_b(gatep_, FF, M);
-        run_gemv_b(w.wd, gatep_, xb2p_, H, FF, H, 0, M);
+        mm(w.wd, gatep_, xb2p_, H, FF, H, 0);
         run_add(xp_, xb2p_, M * H);
+        prof_.end("p.gemm_down");
+        if (pace_layers_) GpuPacer::get().checkpoint(q, "layer");
     }
     // hand the LAST token's hidden state to the M=1 decode state
     CLCHECK(clEnqueueCopyBuffer(q, xp_, x_, (size_t)(M - 1) * H * ES, 0,
@@ -253,6 +286,7 @@ void DeviceModel::hand_over_piece() {
 }
 
 int DeviceModel::read_prompt(const int* tokens, int n, int pos0) {
+    if (!mali_fwd_ && pm_ > 1 && n > 1) return read_prompt_pass(tokens, n, pos0);
     const int M = mali_fwd_ ? std::min(n, mali_mb_) : 1;
     const bool paced = prompt_ev_ != nullptr;   // the pass before this one set the pace
     const auto t0 = std::chrono::steady_clock::now();
@@ -273,6 +307,31 @@ int DeviceModel::read_prompt(const int* tokens, int n, int pos0) {
         constexpr double PIECE_MS = 40;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         piece_layers_ = std::max(1, std::min(m_.layers, (int)(PIECE_MS * m_.layers / std::max(ms, 1.0))));
+    }
+    return M;
+}
+
+// One GEMM pass over up to pm_ prompt tokens (prefill()). Without the pacer (CLI, benchmarks) every
+// pass has pm_ tokens. In the app (NNOPT_GPU_YIELD=1) one layer of a pass must stay short enough for
+// the screen to get the GPU between layers: the first pass has 8 tokens, and each pass sizes the next
+// from its own measured time so that a layer takes about 2/3 of the pacer's budget (a 64-token layer
+// is ~20 ms on a Galaxy S26, but would be several hundred ms on an Adreno 620).
+int DeviceModel::read_prompt_pass(const int* tokens, int n, int pos0) {
+    GpuPacer& gp = GpuPacer::get();
+    const bool paced = gp.enabled();
+    if (paced && !pass_timed_) pm_cur_ = std::min(pm_, 8);
+    const int M = std::min(n, paced ? pm_cur_ : pm_);
+    const auto t0 = std::chrono::steady_clock::now();
+    pace_layers_ = paced;
+    prefill(tokens, M, pos0);
+    pace_layers_ = false;
+    if (paced) {
+        clFinish(ocl_.queue());
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double per_tok_layer = ms / ((double)M * m_.layers);
+        const int want = (int)(gp.budget_ms() * 2.0 / 3.0 / std::max(per_tok_layer, 1e-3));
+        pm_cur_ = std::max(1, std::min(pm_, want));
+        pass_timed_ = true;
     }
     return M;
 }
@@ -360,6 +419,69 @@ void DeviceModel::build_programs(const std::string& kdir) {
     }
     k_swiglu_ = K(B("mlp.cl"), "swiglu_inplace");
     k_add_ = K(B("utils.cl"), "element_add");
+    // Prompt GEMM. Optional: if the file is missing or does not build, prompts are read one token
+    // per pass as before. BONSAI_GEMM_TILE="rows,tokens,bf" picks another kernel of q1_gemm.cl.
+    if (const char* t = getenv("BONSAI_GEMM_TILE")) sscanf(t, "%d,%d,%d", &gemm_rn_, &gemm_rm_, &gemm_bf_);
+    choose_prompt_pass(kdir + "/q1_gemm.cl", kopts + " -DBF=" + std::to_string(gemm_bf_));
+    // Attention kernels of kernels/attn_prefill.cl (fp32 storage only): for prompt passes when the
+    // GEMM is on (BONSAI_PF_ATTN=0: attention.cl's), and for decode on Adreno (BONSAI_DEC_ATTN=0/1).
+    const char* pfa = getenv("BONSAI_PF_ATTN");
+    const char* dea = getenv("BONSAI_DEC_ATTN");
+    char dname[256] = {0};
+    clGetDeviceInfo(ocl_.device(), CL_DEVICE_NAME, sizeof(dname) - 1, dname, nullptr);
+    const bool want_pf = k_gemm_ && !(pfa && pfa[0] == '0');
+    const bool want_dec = dea ? dea[0] == '1' : strstr(dname, "Adreno") != nullptr;
+    if ((want_pf || want_dec) && ES == 4 && m_.heads % m_.kv_heads == 0 &&
+        m_.heads / m_.kv_heads <= 8 && m_.head_dim % 4 == 0) {
+        if (const char* t = getenv("BONSAI_PF_TT")) pf_tt_ = std::max(1, std::min(8, atoi(t)));
+        const std::string aopts = kopts + " -DNREP=" + std::to_string(m_.heads / m_.kv_heads) +
+                                  " -DTT=" + std::to_string(pf_tt_);
+        cl_kernel ks = nullptr, ksm = nullptr, ko = nullptr, kd = nullptr;
+        if (cl_program pa2 = ocl_.build_program_from_file(kdir + "/attn_prefill.cl", aopts)) {
+            cl_int e1, e2, e3, e4;
+            ks = clCreateKernel(pa2, "pf_scores", &e1);
+            ksm = clCreateKernel(pa2, "pf_softmax", &e2);
+            ko = clCreateKernel(pa2, "pf_attn_out", &e3);
+            kd = clCreateKernel(pa2, "dec_attn_out", &e4);
+            if (e1 != CL_SUCCESS || e2 != CL_SUCCESS || e3 != CL_SUCCESS || e4 != CL_SUCCESS) ks = nullptr;
+        }
+        if (ks) {
+            k_pf_scores_ = ks; k_pf_softmax_ = ksm;
+            if (want_pf) k_pf_attnout_ = ko;
+            if (want_dec) k_dec_attnout_ = kd;
+        } else {
+            fprintf(stderr, "[attn] attn_prefill.cl unavailable: attention.cl kernels\n");
+        }
+    }
+    fprintf(stderr, "[attn] prompt passes: %s, decode: %s\n", k_pf_attnout_ ? "attn_prefill.cl" : "attention.cl",
+            k_dec_attnout_ ? "attn_prefill.cl" : "attention.cl");
+}
+
+// Tokens per prompt pass. The GEMM reads each weight once per pass and needs fewer instructions per
+// weight and token than q1_gemv4, so a pass of 64 tokens costs a fraction of 64 single-token passes.
+// Default on for Adreno, where it was measured (Galaxy S25 Ultra / S26 / S26+); other GPUs keep one
+// token per pass unless BONSAI_PREFILL_M asks (Mali reads prompts through its own forward pass).
+void DeviceModel::choose_prompt_pass(const std::string& path, const std::string& opts) {
+    char name[256] = {0};
+    clGetDeviceInfo(ocl_.device(), CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
+    pm_ = strstr(name, "Adreno") ? 64 : 1;
+    if (const char* e = getenv("BONSAI_PREFILL_M")) pm_ = atoi(e);
+    pm_ = std::max(1, std::min(128, pm_));
+    if (kv4_) pm_ = 1;   // prefill() writes fp K/V rows; the 4-bit cache is filled token by token
+    cl_program gemm = pm_ > 1 ? ocl_.build_program_from_file(path, opts) : nullptr;
+    if (gemm) {
+        cl_int err;
+        const std::string kn = "q1_gemm_r" + std::to_string(gemm_rn_) + "m" + std::to_string(gemm_rm_);
+        k_gemm_ = clCreateKernel(gemm, kn.c_str(), &err);
+        if (err != CL_SUCCESS) k_gemm_ = nullptr;
+    }
+    if (pm_ > 1 && !k_gemm_) {
+        fprintf(stderr, "[prompt] q1_gemm.cl unavailable: one token per pass\n");
+        pm_ = 1;
+    }
+    pm_cur_ = pm_;
+    fprintf(stderr, "[prompt] up to %d tokens per pass%s\n", pm_,
+            pm_ > 1 ? (" (GEMM tile " + std::to_string(gemm_rn_) + "x" + std::to_string(gemm_rm_) + ")").c_str() : "");
 }
 
 cl_mem DeviceModel::make_bits_image(cl_mem buf, size_t texels) {
@@ -533,7 +655,8 @@ void DeviceModel::make_scratch() {
     vv_ = clCreateSubBuffer(qkv_, 0, CL_BUFFER_CREATE_TYPE_REGION, &rv, &serr);
     CLCHECK(serr, "sub v");
     att_ = scratch(m_.heads * D * es, "att");
-    scores_ = scratch((size_t)m_.heads * M_MAX * CTX_CAP * es, "scores");
+    const size_t PM = (size_t)chunk_max();
+    scores_ = scratch((size_t)m_.heads * PM * CTX_CAP * es, "scores");
     gu_ = scratch((size_t)2 * m_.ffn * es, "gu");
     cl_buffer_region rg{0, (size_t)m_.ffn * es};
     cl_buffer_region ru{(size_t)m_.ffn * es, (size_t)m_.ffn * es};
@@ -545,18 +668,18 @@ void DeviceModel::make_scratch() {
     xsum_ = scratch((m_.ffn / 64) * 4, "xsum");
     counter_ = scratch(8, "counter");
     amax_ = scratch(4, "amax");
-    // batched-prefill scratch (M_MAX tokens per chunk)
-    xp_ = scratch((size_t)M_MAX * H * es, "xp");
-    xbp_ = scratch((size_t)M_MAX * H * es, "xbp");
-    xb2p_ = scratch((size_t)M_MAX * H * es, "xb2p");
-    qp_ = scratch((size_t)M_MAX * m_.heads * D * es, "qp");
-    kp_ = scratch((size_t)M_MAX * m_.kv_heads * D * es, "kp");
-    vp_ = scratch((size_t)M_MAX * m_.kv_heads * D * es, "vp");
-    attp_ = scratch((size_t)M_MAX * m_.heads * D * es, "attp");
-    gatep_ = scratch((size_t)M_MAX * m_.ffn * es, "gatep");
-    upp_ = scratch((size_t)M_MAX * m_.ffn * es, "upp");
-    xsump_ = scratch((size_t)M_MAX * (m_.ffn / 64) * 4, "xsump");
-    tokbuf_ = scratch(M_MAX * 4, "tokbuf");
+    // batched-prefill scratch (chunk_max() tokens per pass)
+    xp_ = scratch(PM * H * es, "xp");
+    xbp_ = scratch(PM * H * es, "xbp");
+    xb2p_ = scratch(PM * H * es, "xb2p");
+    qp_ = scratch(PM * m_.heads * D * es, "qp");
+    kp_ = scratch(PM * m_.kv_heads * D * es, "kp");
+    vp_ = scratch(PM * m_.kv_heads * D * es, "vp");
+    attp_ = scratch(PM * m_.heads * D * es, "attp");
+    gatep_ = scratch(PM * m_.ffn * es, "gatep");
+    upp_ = scratch(PM * m_.ffn * es, "upp");
+    xsump_ = scratch(PM * (std::max(m_.ffn, m_.heads * D) / 64) * 4, "xsump");
+    tokbuf_ = scratch(PM * 4, "tokbuf");
     // 4-bit KV: per (token,kv-head) group = 2B scale + head_dim/2 nibbles.
     const bool kv4 = getenv("BONSAI_KV4") != nullptr;
     const size_t grp = kv4 ? (2 + (size_t)m_.head_dim / 2) : (size_t)m_.head_dim * es;

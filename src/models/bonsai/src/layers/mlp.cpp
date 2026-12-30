@@ -195,3 +195,26 @@ void DeviceModel::run_swiglu(cl_mem g, cl_mem u, int n) {
     arg(k_swiglu_, a++, sizeof(int), &n, "sw.n");
     run1(k_swiglu_, n, 0, "swiglu");
 }
+
+// Prompt GEMM (kernels/q1_gemm.cl): out[m][n] = W[row_off + n] . x[m] for M tokens, the xsum of
+// x already in xsump_ (run_xsum_b). Grid: dimension 0 = token groups of gemm_rm_ (64 lanes each),
+// dimension 1 = blocks of 64 * gemm_rn_ rows.
+void DeviceModel::run_gemm(QW& W, cl_mem x, cl_mem out, int N, int K, int Ntot, int row_off, int M) {
+    int a = 0;
+    arg(k_gemm_, a++, sizeof(cl_mem), &W.bits, "gm.Wb");
+    arg(k_gemm_, a++, sizeof(cl_mem), &W.scales, "gm.Ws");
+    arg(k_gemm_, a++, sizeof(cl_mem), &x, "gm.x");
+    arg(k_gemm_, a++, sizeof(cl_mem), &xsump_, "gm.xs");
+    arg(k_gemm_, a++, sizeof(cl_mem), &out, "gm.o");
+    arg(k_gemm_, a++, sizeof(int), &N, "gm.N");
+    arg(k_gemm_, a++, sizeof(int), &K, "gm.K");
+    arg(k_gemm_, a++, sizeof(int), &Ntot, "gm.Nt");
+    arg(k_gemm_, a++, sizeof(int), &row_off, "gm.ro");
+    arg(k_gemm_, a++, sizeof(int), &M, "gm.M");
+    arg(k_gemm_, a++, sizeof(int), &N, "gm.ldo");
+    size_t g[2] = {(size_t)((M + gemm_rm_ - 1) / gemm_rm_) * 64,
+                   (size_t)((N + 64 * gemm_rn_ - 1) / (64 * gemm_rn_))};
+    size_t l[2] = {64, 1};
+    CLCHECK(clEnqueueNDRangeKernel(ocl_.queue(), k_gemm_, 2, nullptr, g, l, 0, nullptr,
+                                   kprof_.next(k_gemm_)), "gemm");
+}
