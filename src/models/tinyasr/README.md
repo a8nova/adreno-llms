@@ -18,40 +18,40 @@ PACK=en-es-it-pt ./scripts/run_android.sh clip.wav en   # 16 kHz WAV, and a lang
 
 | Phone | GPU | 10.8 s clip, ms | Times real time | Live update, ms |
 |---|---|--:|--:|--:|
-| Galaxy Z Fold8 | Adreno 840 | 65 | 167× | 13 |
-| Galaxy Z TriFold | Adreno 830 | 70 | 155× | 13 |
-| Galaxy S25 Ultra | Adreno 830 | 70 | 155× | 13 |
-| Galaxy S25 | Adreno 830 | 70 | 154× | 13 |
-| Galaxy S26 | Adreno 840 | 93 | 116× | 18 |
-| Galaxy S24 (Snapdragon) | Adreno 750 | 99 | 109× | 20 |
-| Galaxy Z Fold6 | Adreno 750 | 111 | 98× | 20 |
-| Galaxy S24 (Exynos) | Xclipse 940 | 112 | 97× | 21 |
-| Xiaomi 14 | Adreno 750 | 166 | 65× | 27 |
-| Pixel 8 Pro | Mali-G715 | 176 | 61× | 41 |
-| Pixel 11 Pro Fold | PowerVR CXTP-48-1536 | 202 | 53× | 39 |
-| Xperia 1 V | Adreno 740 | 233 | 46× | 36 |
-| Pixel 10 | PowerVR DXT-48-1536 | 276 | 39× | 57 |
-| OnePlus 10T | Adreno 730 | 277 | 39× | 51 |
-| Galaxy S22 | Adreno 730 | 290 | 37× | 59 |
-| Galaxy A54 | Mali-G68 | 304 | 35× | 48 |
-| Galaxy A36 | Adreno 710 | 333 | 32× | 29 |
-| Nothing Phone (4a) | Adreno 810 | 335 | 32× | 27 |
-| Lenovo Tab P12 | Mali-G68 | 351 | 31× | 49 |
-| Galaxy A55 | Xclipse 530 | 368 | 29× | 27 |
-| Galaxy S20 FE | Adreno 650 | 370 | 29× | 41 |
-| Galaxy A53 | Mali-G68 | 411 | 26× | 50 |
-| Galaxy A16 | Mali-G57 | 519 | 21× | 56 |
-| Oppo A79 | Mali-G57 | 620 | 17× | 94 |
-| Xperia 10 V | Adreno 619 | 732 | 15× | 44 |
-| OnePlus Nord CE 3 Lite | Adreno 619 | 785 | 14× | 54 |
-| Galaxy A06 | Mali-G52 | 840 | 13× | 59 |
-| Infinix Smart 8 | Mali-G57 | 1298 | 8× | 68 |
-| realme C53 | Mali-G57 | 1401 | 8× | 98 |
-| Galaxy A05s | Adreno 610 | 1680 | 6× | 72 |
-| Xperia 10 II | Adreno 610 | 1952 | 6× | 110 |
-| Sharp Aquos sense2 | Adreno 506 | 3877 | 3× | 130 |
-| Galaxy A03s | PowerVR GE8320 | 4373 | 2× | 553 |
-| Galaxy A12 | PowerVR GE8320 | 4769 | 2× | 470 |
+| Galaxy Z Fold8 | Adreno 840 | 65 | 167× | 11 |
+| Galaxy S25 | Adreno 830 | 70 | 154× | 12 |
+| Galaxy Z TriFold | Adreno 830 | 71 | 153× | 12 |
+| Galaxy S25 Ultra | Adreno 830 | 71 | 153× | 12 |
+| Galaxy S26 | Adreno 840 | 92 | 118× | 15 |
+| Galaxy S24 (Snapdragon) | Adreno 750 | 97 | 111× | 42 |
+| Galaxy S24 (Exynos) | Xclipse 940 | 112 | 96× | 19 |
+| Galaxy Z Fold6 | Adreno 750 | 114 | 95× | 21 |
+| Xiaomi 14 | Adreno 750 | 134 | 81× | 20 |
+| Pixel 8 Pro | Mali-G715 | 162 | 67× | 36 |
+| Pixel 11 Pro Fold | PowerVR CXTP-48-1536 | 200 | 54× | 36 |
+| Xperia 1 V | Adreno 740 | 221 | 49× | 34 |
+| Galaxy S22 | Adreno 730 | 237 | 46× | 56 |
+| Pixel 10 | PowerVR DXT-48-1536 | 245 | 44× | 53 |
+| OnePlus 10T | Adreno 730 | 260 | 42× | 50 |
+| Galaxy A54 | Mali-G68 | 292 | 37× | 45 |
+| Galaxy A36 | Adreno 710 | 331 | 33× | 29 |
+| Lenovo Tab P12 | Mali-G68 | 332 | 33× | 44 |
+| Nothing Phone (4a) | Adreno 810 | 344 | 31× | 30 |
+| Galaxy S20 FE | Adreno 650 | 369 | 29× | 37 |
+| Galaxy A55 | Xclipse 530 | 370 | 29× | 25 |
+| Galaxy A53 | Mali-G68 | 456 | 24× | 60 |
+| Galaxy A16 | Mali-G57 | 528 | 20× | 50 |
+| Oppo A79 | Mali-G57 | 612 | 18× | 60 |
+| Xperia 10 V | Adreno 619 | 716 | 15× | 45 |
+| OnePlus Nord CE 3 Lite | Adreno 619 | 726 | 15× | 49 |
+| Galaxy A06 | Mali-G52 | 851 | 13× | 61 |
+| Infinix Smart 8 | Mali-G57 | 1317 | 8× | 68 |
+| realme C53 | Mali-G57 | 1377 | 8× | 84 |
+| Galaxy A05s | Adreno 610 | 1695 | 6× | 64 |
+| Xperia 10 II | Adreno 610 | 2418 | 4× | 129 |
+| Galaxy A03s | PowerVR GE8320 | 3605 | 3× | 205 |
+| Sharp Aquos sense2 | Adreno 506 | 4122 | 3× | 131 |
+| Galaxy A12 | PowerVR GE8320 | 4486 | 2× | 191 |
 
 All 1326 texts on these phones are the same as the original PyTorch model's. Needs 64-bit Android.
 

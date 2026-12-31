@@ -101,15 +101,18 @@ static cl_program build(const std::string& src, const std::string& own, bool mus
              (unsigned long long)fnv(src + "|" + opts + "|" + dev_str(CL_DEVICE_NAME) + "|" + dev_str(CL_DRIVER_VERSION)));
     const std::string path = g_cache_dir + name;
     cl_int e;
-    if (FILE* f = g_cache_dir.empty() ? nullptr : fopen(path.c_str(), "rb")) {
-        fclose(f);
-        const std::string bin = read_file(path);
-        const unsigned char* bp = (const unsigned char*)bin.data();
-        const size_t sz = bin.size();
+    auto from_binary = [&](const void* bin, size_t sz) -> cl_program {
+        const unsigned char* bp = (const unsigned char*)bin;
         cl_int st = CL_SUCCESS;
         cl_program p = clCreateProgramWithBinary(ctx, 1, &dev, &sz, &bp, &st, &e);
         if (e == CL_SUCCESS && st == CL_SUCCESS && clBuildProgram(p, 1, &dev, opts.c_str(), nullptr, nullptr) == CL_SUCCESS) return p;
         if (p) clReleaseProgram(p);
+        return nullptr;
+    };
+    if (FILE* f = g_cache_dir.empty() ? nullptr : fopen(path.c_str(), "rb")) {
+        fclose(f);
+        const std::string bin = read_file(path);
+        if (cl_program p = from_binary(bin.data(), bin.size())) return p;
     }
     const char* s = src.c_str();
     cl_program p = clCreateProgramWithSource(ctx, 1, &s, nullptr, &e);
@@ -125,12 +128,17 @@ static cl_program build(const std::string& src, const std::string& own, bool mus
         clReleaseProgram(p);
         return nullptr;
     }
-    if (!g_cache_dir.empty()) {
-        size_t sz = 0;
-        clGetProgramInfo(p, CL_PROGRAM_BINARY_SIZES, sizeof sz, &sz, nullptr);
-        std::vector<unsigned char> bin(sz);
-        unsigned char* bp = bin.data();
-        if (sz && clGetProgramInfo(p, CL_PROGRAM_BINARIES, sizeof bp, &bp, nullptr) == CL_SUCCESS) write_cache(path, bin.data(), sz);
+    size_t sz = 0;
+    clGetProgramInfo(p, CL_PROGRAM_BINARY_SIZES, sizeof sz, &sz, nullptr);
+    std::vector<unsigned char> bin(sz);
+    unsigned char* bp = bin.data();
+    if (sz && clGetProgramInfo(p, CL_PROGRAM_BINARIES, sizeof bp, &bp, nullptr) == CL_SUCCESS) {
+        if (!g_cache_dir.empty()) write_cache(path, bin.data(), sz);
+        // PowerVR GE8320 runs a program built from source up to 10 times slower for about a minute, but not its binary
+        if (cl_program b = from_binary(bin.data(), sz)) {
+            clReleaseProgram(p);
+            return b;
+        }
     }
     return p;
 }

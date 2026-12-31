@@ -409,7 +409,7 @@ struct TinyAsr {
             if (y.pos) clReleaseMemObject(y.pos);
             y.pos_T = pos_Tm;
             y.pos = buf((size_t)(2 * pos_Tm - 1) * p.N * 4);
-            linear(g_enc, pos_basis, p.K, p, y.pos, p.N, 2 * pos_Tm - 1);
+            enc_linear(pos_basis, p.K, p, y.pos, p.N, 2 * pos_Tm - 1);
         }
         return y.pos;
     }
@@ -430,7 +430,7 @@ struct TinyAsr {
         {
             Scope s;
             cl_mem P = pos_table(L, L.aw_pos, src), A = kept(s, 0, L.aw_in.N);
-            linear(g_enc, x, D, L.aw_in, A, L.aw_in.N, T, ACT_NONE, nullptr, 0, 0, at * L.aw_in.N);
+            enc_linear(x, D, L.aw_in, A, L.aw_in.N, T, ACT_NONE, nullptr, 0, 0, at * L.aw_in.N);
             Args(attn_scores)(A)(L.aw_in.N)(H)(at)(T)(lo)(src)(P)(L.pos_T - 1 - (src - T))(attn);
             run3(attn_scores, (src + 3) / 4, (T + 3) / 4, H);
             Args(softmax_rows)(attn)(src)(src);
@@ -439,38 +439,38 @@ struct TinyAsr {
         auto ff = [&](const Lin& in, const Lin& out) {
             Scope s;
             cl_mem h = s.floats((size_t)T * in.N);
-            linear(g_enc, x, D, in, h, in.N, T, ACT_SWOOSHL);
-            linear(g_enc, h, in.N, out, x, D, T, ACT_NONE, x, D);
+            enc_linear(x, D, in, h, in.N, T, ACT_SWOOSHL);
+            enc_linear(h, in.N, out, x, D, T, ACT_NONE, x, D);
         };
         auto self_attn = [&](const Lin& in, const Lin& out, int i) {
             Scope s;
             const int vd = in.N / H;
             cl_mem v = kept(s, i, in.N), o = s.floats((size_t)T * in.N);
-            linear(g_enc, x, D, in, v, in.N, T, ACT_NONE, nullptr, 0, 0, at * in.N);
+            enc_linear(x, D, in, v, in.N, T, ACT_NONE, nullptr, 0, 0, at * in.N);
             Args(attn_apply)(attn)(T)(src)(v)(in.N)(lo)(vd)(o)(v)(0)(0)(0);
             run3(attn_apply, vd / 4, (T + 3) / 4, H);
-            linear(g_enc, o, in.N, out, x, D, T, ACT_NONE, x, D);
+            enc_linear(o, in.N, out, x, D, T, ACT_NONE, x, D);
         };
         auto conv = [&](const ConvMod& m, int i) {
             Scope s;
             cl_mem a = s.floats((size_t)T * 2 * D), g = kept(s, i, D), o = s.floats((size_t)T * D);
-            linear(g_enc, x, D, m.in, a, 2 * D, T);
+            enc_linear(x, D, m.in, a, 2 * D, T);
             Args(glu_sigmoid)(a)(2 * D)(D)(at)(g);
             run2(glu_sigmoid, D / 4, T);
             Args(dwconv1d)(g)(D)(at)(T)(S.ck)(m.cw)(m.cb)(m.kw)(m.kb)(m.scl)(o);
             run2(dwconv1d, D / 4, T);
-            linear(g_enc, o, D, m.out, x, D, T, ACT_NONE, x, D);
+            enc_linear(o, D, m.out, x, D, T, ACT_NONE, x, D);
         };
         ff(L.ff1i, L.ff1o);
         {   // nonlin_attention with the first head's weights
             Scope s;
             cl_mem a = s.floats((size_t)T * 3 * hid), v = kept(s, 1, hid), o = s.floats((size_t)T * hid);
-            linear(g_enc, x, D, L.na_in, a, 3 * hid, T);
+            enc_linear(x, D, L.na_in, a, 3 * hid, T);
             Args(glu_tanh)(a)(hid)(at)(v);
             run2(glu_tanh, hid / 4, T);
             Args(attn_apply)(attn)(T)(src)(v)(hid)(lo)(hid)(o)(a)(3 * hid)(2 * hid)(1);
             run3(attn_apply, hid / 4, (T + 3) / 4, 1);
-            linear(g_enc, o, hid, L.na_out, x, D, T, ACT_NONE, x, D);
+            enc_linear(o, hid, L.na_out, x, D, T, ACT_NONE, x, D);
         }
         self_attn(L.sa1_in, L.sa1_out, 2);
         conv(L.cm1, 4);
@@ -501,7 +501,7 @@ struct TinyAsr {
             cl_mem n = s.floats((size_t)T * D), A = kept(s, 0, L.qkp.N), P = pos_table(L, L.rel, src);
             Args(rms_norm)(x)(D)(L.s[1])(L.s[0])(n);
             run1(rms_norm, T);
-            linear(g_enc, n, D, L.qkp, A, L.qkp.N, T, ACT_NONE, nullptr, 0, 0, at * L.qkp.N);
+            enc_linear(n, D, L.qkp, A, L.qkp.N, T, ACT_NONE, nullptr, 0, 0, at * L.qkp.N);
             Args(attn_scores)(A)(L.qkp.N)(H)(at)(T)(lo)(src)(P)(L.pos_T - 1 - (src - T))(attn);
             run3(attn_scores, (src + 3) / 4, (T + 3) / 4, H);
             Args(softmax_rows)(attn)(src)(src - (T - real));
@@ -510,8 +510,8 @@ struct TinyAsr {
         auto ff = [&](const Lin& in, const Lin& out) {
             Scope s;
             cl_mem h = s.floats((size_t)T * in.N);
-            linear(g_enc, x, D, in, h, in.N, T, ACT_SILU);
-            linear(g_enc, h, in.N, out, x, D, T, ACT_NONE, x, D);
+            enc_linear(x, D, in, h, in.N, T, ACT_SILU);
+            enc_linear(h, in.N, out, x, D, T, ACT_NONE, x, D);
         };
         auto gate = [&](cl_mem v, int n, int rows, cl_mem w, cl_mem a, int lda, int goff, int silu, cl_mem o, cl_mem sum) {
             const int blocks = (T + 31) / 32;
@@ -528,24 +528,24 @@ struct TinyAsr {
         {   // values with one gate before and one after the attention
             Scope s;
             cl_mem a = s.floats((size_t)T * 3 * C), v = kept(s, 1, C), o = s.floats((size_t)T * C);
-            linear(g_enc, x, D, L.vg, a, 3 * C, T);
+            enc_linear(x, D, L.vg, a, 3 * C, T);
             Args(glu_sigmoid)(a)(3 * C)(C)(at)(v);
             run2(glu_sigmoid, C / 4, T);
             Args(attn_apply)(attn)(T)(src)(v)(C)(lo)(C / H)(o)(v)(0)(0)(0);
             run3(attn_apply, C / H / 4, (T + 3) / 4, H);
             gate(v, C, T, L.attn_mean, a, 3 * C, 2 * C, 0, o, L.sums[0]);
-            linear(g_enc, o, C, L.out, x, D, T, ACT_NONE, x, D);
+            enc_linear(o, C, L.out, x, D, T, ACT_NONE, x, D);
         }
         if (S.ck) {
             {
                 Scope s;
                 cl_mem a = s.floats((size_t)T * 2 * D), v = kept(s, 2, D), o = s.floats((size_t)T * D);
-                linear(g_enc, x, D, L.ci, a, 2 * D, T);
+                enc_linear(x, D, L.ci, a, 2 * D, T);
                 copy(a, 2 * D, 0, v, D, at * D, D, T);
                 Args(dwconv_causal)(v)(D)(D)(at)(real)(S.ck)(L.dw)(o);
                 run2(dwconv_causal, D / 4, T);
                 gate(v, D, real, L.conv_mean, a, 2 * D, D, 1, o, L.sums[1]);
-                linear(g_enc, o, D, L.co, x, D, T, ACT_NONE, x, D);
+                enc_linear(o, D, L.co, x, D, T, ACT_NONE, x, D);
             }
             ff(L.ff2i, L.ff2o);
         }
@@ -572,11 +572,11 @@ struct TinyAsr {
             const int n = Tp / S.ds, real = (T + S.ds - 1) / S.ds, wide = D0 * S.ds;
             Scope s;
             cl_mem y = s.floats((size_t)n * S.dim), sum = s.floats((size_t)n * S.dim);
-            linear(g_enc, full, wide, S.proj, y, S.dim, n);
+            enc_linear(full, wide, S.proj, y, S.dim, n);
             Args(stack_in)(y)(S.dim)(S.scales[0])(S.scales[1])(sum);
             run2(stack_in, S.dim / 4, n);
             for (size_t l = 0; l < S.zap.size(); l++) zap_layer(S, S.zap[l], y, n, real, S.scales[l + 2], sum, live);
-            linear(g_enc, sum, S.dim, S.proj_t, full, wide, n, ACT_NONE, full, wide);
+            enc_linear(sum, S.dim, S.proj_t, full, wide, n, ACT_NONE, full, wide);
         }
         return full;
     }
@@ -608,19 +608,19 @@ struct TinyAsr {
             cl_mem p2 = s.floats((size_t)H2 * W2 * conv2.K), p3 = s.floats((size_t)rows * W3 * conv3.K);
             Args(patches)(a)(C1)(80)(W2)(2)(2)(p2);
             run3(patches, 3 * C1 / 4, 3, (size_t)H2 * W2);
-            linear(g_enc, p2, conv2.K, conv2, b, C2, H2 * W2, act);
+            enc_linear(p2, conv2.K, conv2, b, C2, H2 * W2, act);
             Args(patches)(b)(C2)(W2)(W3)(1)(2)(p3);
             run3(patches, 3 * C2 / 4, 3, (size_t)rows * W3);
-            linear(g_enc, p3, conv3.K, conv3, c, 128, rows * W3, act);
+            enc_linear(p3, conv3.K, conv3, c, 128, rows * W3, act);
             cl_mem d = s.floats((size_t)P * 128), e = s.floats((size_t)P * pw1.N), r = s.floats((size_t)T * F);
             Args(dwconv7x7)(c)(128)(rows)(W3)(dww)(dwb)(y0)(d);
             run3(dwconv7x7, 32, W3, T);
-            linear(g_enc, d, 128, pw1, e, pw1.N, P, zap ? ACT_SWASH : ACT_SWOOSHL);
-            linear(g_enc, e, pw1.N, pw2, d, 128, P);
+            enc_linear(d, 128, pw1, e, pw1.N, P, zap ? ACT_SWASH : ACT_SWOOSHL);
+            enc_linear(e, pw1.N, pw2, d, 128, P);
             Args(embed_reshape)(d)(c)(y0)(128)(W3)(r);
             run3(embed_reshape, 32, W3, T);
             x = all.floats((size_t)T * D0);
-            linear(g_enc, r, F, emb_out, x, D0, T);
+            enc_linear(r, F, emb_out, x, D0, T);
             if (!zap) {
                 Args(bias_norm)(x)(D0)(emb_norm_b)(emb_norm_scale);
                 run1(bias_norm, T);
@@ -644,7 +644,7 @@ struct TinyAsr {
         } else {
             zip_encoder(x, T, all, enc, live);
         }
-        linear(g_enc, enc, C, enc_proj, encp, enc_proj.N, Te, ACT_NONE, nullptr, 0, 0, to * enc_proj.N);
+        enc_linear(enc, C, enc_proj, encp, enc_proj.N, Te, ACT_NONE, nullptr, 0, 0, to * enc_proj.N);
         CK(clFlush(q));
     }
 
@@ -864,7 +864,7 @@ struct TinyAsr {
     // pcm: the samples live_window asked for. enc_out: add the encoder's output to it
     void live_chunk(const float* pcm, int lang, std::vector<float>* enc_out = nullptr) {
         const double t0 = now_ms();
-        GpuPacer::get().begin();
+        GpuPacer::get().begin_live(chunk * 20);
         size_t from, to;
         live_window(from, to);
         const int y0 = std::min(3, live_frames), mel = 2 * (live_frames - y0), nf = 2 * (live_frames + chunk) + 13 - mel, done = live_frames / 2;
@@ -901,7 +901,7 @@ struct TinyAsr {
         beam_run(live_beam, live_encp, live_frames / 2, false);
         enc_ms = t1 - t0;       // without NNOPT_PROFILE only the time to hand the work over
         beam_ms = now_ms() - t1;
-        GpuPacer::get().end("chunk", q);
+        GpuPacer::get().end_live(q);
         if (g_prof) { CK(clFinish(q)); prof_collect(); }
     }
     std::vector<int> live_text() const { return beam_best(live_beam); }

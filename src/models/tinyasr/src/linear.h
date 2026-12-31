@@ -6,7 +6,7 @@ enum { ACT_NONE = 0, ACT_SWOOSHL = 1, ACT_SWOOSHR = 2, ACT_TANH_SUM = 3, ACT_SIL
 
 struct Shape { int r, lx, ly, half = 0; };   // rows per work-item, work-group size (0: the driver picks), sums in fp16
 static Kernel g_lin[4][4];                 // by the bits per weight (4, 8, 16; 3: 4 with sums in fp16) and log2 of the rows
-static Shape g_enc = {4, 0, 0}, g_beam = {4, 0, 0};
+static Shape g_enc = {4, 0, 0}, g_live = {4, 0, 0}, g_beam = {4, 0, 0};   // g_live: the encoder on the few rows of a live update
 static std::string g_lin_src;
 
 static int log2i(int r) { return r > 1 ? 1 + log2i(r / 2) : 0; }
@@ -110,6 +110,11 @@ static void linear(Shape s, cl_mem X, int ldx, const Lin& L, cl_mem Y, int ldy, 
     launch(k, 2, g, own ? l : nullptr);
 }
 
+static void enc_linear(cl_mem X, int ldx, const Lin& L, cl_mem Y, int ldy, int M, int act = ACT_NONE, cl_mem res = nullptr, int ldr = 0,
+                       int res_off = 0, int y_off = 0) {
+    linear(M <= 16 ? g_live : g_enc, X, ldx, L, Y, ldy, M, act, res, ldr, res_off, y_off);
+}
+
 // Which shape is fastest differs a lot between GPUs, so the first start times a few on real weights and keeps the
 // choice in the kernel cache directory. Every shape makes the same sums; a shape whose result is off from the same
 // product on the CPU (a compiler bug on that GPU) is never used, and if none is right the engine refuses to run.
@@ -138,7 +143,8 @@ static bool tune(const Lin& enc, const Lin& beam) {
         if (FILE* f = fopen(path.c_str(), "r")) {
             char line[1024] = {};
             const bool have = fgets(line, sizeof line, f) && std::string(line) == sig + "\n" &&
-                              fscanf(f, "%d %d %d %d %d %d %d", &g_enc.r, &g_enc.lx, &g_enc.ly, &g_enc.half, &g_beam.r, &g_beam.lx, &g_beam.ly) == 7;
+                              fscanf(f, "%d %d %d %d %d %d %d %d %d %d %d", &g_enc.r, &g_enc.lx, &g_enc.ly, &g_enc.half, &g_live.r, &g_live.lx, &g_live.ly, &g_live.half,
+                                     &g_beam.r, &g_beam.lx, &g_beam.ly) == 11;
             fclose(f);
             if (have) return false;
         }
@@ -185,11 +191,13 @@ static bool tune(const Lin& enc, const Lin& beam) {
     if (enc.bits == 4 && dev_str(CL_DEVICE_EXTENSIONS).find("cl_khr_fp16") != std::string::npos)
         for (Shape c : {Shape{4, 0, 0}, {4, 16, 4}, {4, 64, 1}, {4, 16, 8}}) { c.half = 1; shapes.push_back(c); }
     g_enc = pick("encoder", enc, 32, shapes);
+    for (Shape c : {Shape{4, 16, 1}, {4, 32, 1}, {4, 16, 2}, {2, 32, 1}, {2, 32, 2}}) shapes.push_back(c);
+    g_live = pick("live", enc, 8, shapes);
     g_beam = pick("beam", beam, 4, {{4, 0, 0}, {4, 64, 1}, {4, 128, 1}, {4, 32, 1}, {4, 16, 1}, {2, 0, 0}, {2, 64, 2}, {2, 32, 2}, {1, 0, 0}, {1, 64, 4}, {1, 16, 4}});
     fprintf(stderr, "[tune] took %.1f s\n", (now_ms() - t0) / 1e3);
     if (!g_cache_dir.empty()) {
-        char s[96];
-        snprintf(s, sizeof s, "\n%d %d %d %d %d %d %d\n", g_enc.r, g_enc.lx, g_enc.ly, g_enc.half, g_beam.r, g_beam.lx, g_beam.ly);
+        char s[128];
+        snprintf(s, sizeof s, "\n%d %d %d %d %d %d %d %d %d %d %d\n", g_enc.r, g_enc.lx, g_enc.ly, g_enc.half, g_live.r, g_live.lx, g_live.ly, g_live.half, g_beam.r, g_beam.lx, g_beam.ly);
         const std::string out = sig + s;
         write_cache(path, out.data(), out.size());
     }

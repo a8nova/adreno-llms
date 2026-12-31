@@ -22,6 +22,7 @@
 // Header-only, no shared code between engines: copy it per engine.
 #pragma once
 #include "cl_loader.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +83,12 @@ public:
     // work-item is measured on its first launch, and corrected by how long the pieces really take.
     void run_timed(cl_command_queue q, cl_kernel k, cl_uint dim, const size_t* g, const size_t* local, const char* name,
                    bool sliceable) {
+        if (live_ms_ > 0) {
+            CK(clEnqueueNDRangeKernel(q, k, dim, nullptr, g, local, 0, nullptr, nullptr));
+            pending_ns_ = 1;
+            if (++live_count_ % live_step_ == 0) drain(q);
+            return;
+        }
         double items = 1;
         for (cl_uint i = 0; i < dim; ++i) items *= (double)g[i];
         double& rate = rate_[name];
@@ -104,6 +111,40 @@ public:
         if (pending_ns_ > 0 && pending_ns_ + rate * items * scale_ > budget_ms_ * 1e6) drain(q);
         CK(clEnqueueNDRangeKernel(q, k, dim, nullptr, g, local, 0, nullptr, nullptr));
         pending_ns_ += rate * items * scale_;
+    }
+    // A live update always makes the same launches, so it is cut into equal numbers of them, with no estimates. Waiting
+    // between pieces costs up to 30 ms each on PowerVR GE8320, so it starts with one piece and tries more, until they are
+    // short enough for the screen or the update gets slower.
+    void begin_live(double available_ms) {
+        if (!enabled_) return;
+        begin();
+        pending_ns_ = 0;
+        live_ms_ = available_ms;
+        live_count_ = 0;
+    }
+    void end_live(cl_command_queue q) {
+        if (!enabled_) return;
+        drain(q);
+        const double ms = std::chrono::duration<double, std::milli>(clock::now() - run_t0_).count(), longest = run_max_ms_;
+        if (!live_settled_ && ++live_seen_ > 2) {     // the first two updates after a change do not count
+            live_sum_ += ms;
+            if (live_seen_ == 6) {
+                const double mean = live_sum_ / 4;
+                if (live_best_ > 0 && mean > 1.05 * live_best_ && mean > 0.6 * live_ms_) {
+                    --live_pieces_;
+                    live_settled_ = true;
+                } else {
+                    live_best_ = live_best_ > 0 ? std::min(live_best_, mean) : mean;
+                    if (longest > 1.5 * budget_ms_ && live_pieces_ < 8) ++live_pieces_;
+                    else live_settled_ = true;
+                }
+                live_seen_ = 0;
+                live_sum_ = 0;
+            }
+        }
+        live_step_ = std::max(1, (live_count_ + live_pieces_ - 1) / live_pieces_);
+        live_ms_ = 0;
+        end("chunk");
     }
     double drain(cl_command_queue q) {
         if (pending_ns_ <= 0) { last_ = clock::now(); return 0; }
@@ -241,6 +282,10 @@ private:
     double run_max_ms_ = 0;
     clock::time_point run_t0_ = clock::now();
     std::unordered_map<std::string, double> rate_;
+    double live_ms_ = 0;                  // begin_live: the time an update may take; 0 outside of one
+    int live_count_ = 0, live_step_ = 1 << 30, live_pieces_ = 1, live_seen_ = 0;
+    double live_sum_ = 0, live_best_ = 0;
+    bool live_settled_ = false;
     double pending_ns_ = 0, scale_ = 1;   // run_timed: estimated work handed over since the last drain
     clock::time_point last_;
     const char* last_name_ = nullptr;

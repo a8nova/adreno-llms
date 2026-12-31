@@ -100,8 +100,8 @@ int main(int argc, char** argv) {
     if (!lang.empty() && lang != "none" && lid < 0) DIE("unknown language %s, this model knows%s", lang.c_str(), known.c_str());
     if (lid < 0) fprintf(stderr, "warning: no --lang given, the text will be poor. This model knows%s\n", known.c_str());
     CK(clFinish(q));
-    fprintf(stderr, "[tinyasr] loaded in %.0f ms, %.1f MB of weights, encoder %dx%dx%d, beam %dx%dx%d\n", now_ms() - t_start, m.w.total / 1e6,
-            g_enc.r, g_enc.lx, g_enc.ly, g_beam.r, g_beam.lx, g_beam.ly);
+    fprintf(stderr, "[tinyasr] loaded in %.0f ms, %.1f MB of weights, encoder %dx%dx%d, live %dx%dx%d, beam %dx%dx%d\n", now_ms() - t_start, m.w.total / 1e6,
+            g_enc.r, g_enc.lx, g_enc.ly, g_live.r, g_live.lx, g_live.ly, g_beam.r, g_beam.lx, g_beam.ly);
     if (chunk && chunk != 16 && chunk != 32) DIE("--chunk must be 16 or 32");
     if (chunk) m.chunk = chunk;
     if (stream) return run_stream(m, lid, so);
