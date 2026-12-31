@@ -23,7 +23,7 @@ Beyond text generation, eight model types now run **fully on-device** on Adreno 
 
 - **👁️ Vision (VLM)** — [SmolVLM-256M-Instruct](src/models/smolvlm-256m-instruct/) and [LFM2.5-VL-450M](src/models/lfm2-5-vl-450m/): image + text in, text out.
 - **🗣️ Speech (TTS)** — [MMS-TTS](src/models/mms-tts/), [Kokoro-82M](src/models/kokoro-82m/) and [Pocket-TTS](src/models/pocket-tts/): text in, speech out.
-- **🎧 Listening (ASR)** — [TinyASR](src/models/tinyasr/) (4 languages, 100× real time on Galaxy S25), [Whisper-tiny](src/models/whisper-tiny/) (with real-time streaming transcription) and [Moonshine-tiny](src/models/moonshine-tiny/) (raw-waveform in, no mel stage — RTF ~0.3 one-shot): speech in, text out.
+- **🎧 Listening (ASR)** — [TinyASR](src/models/tinyasr/) (73 languages in 4-bit packs of about 40 MB, live, 154× real time on Galaxy S25), [Whisper-tiny](src/models/whisper-tiny/) (with real-time streaming transcription) and [Moonshine-tiny](src/models/moonshine-tiny/) (raw-waveform in, no mel stage — RTF ~0.3 one-shot): speech in, text out.
 - **🎵 Music (text→music)** — [MusicGen-small](src/models/musicgen-small/): text prompt in, music out. [Magenta RealTime 2](src/models/magenta-realtime-2/): a live, continuous stream of music you steer with text prompts while it plays, in real time on Adreno 840.
 - **🌐 Translation (S2ST/S2TT)** — [SeamlessM4T UnitY-small](src/models/seamless-m4t-unity-small/): speech in → translated speech or text out (English/Spanish/Portuguese/Hindi/Russian).
 - **🎙️ Voice cloning (tone-color conversion)** — [OpenVoice V2](src/models/openvoice-v2/): speech in → the same speech re-voiced in a target speaker's tone color, fused single-pass clone at ~2× real-time.
@@ -101,7 +101,7 @@ RTF = processing time / audio duration (lower is better; < 1.0 = faster than rea
 |---|:-:|---:|---|---:|---:|---:|---:|---|
 | [Whisper-tiny](src/models/whisper-tiny/) | fp16 | 37M | Whisper encoder-decoder (4 enc + 4 dec, d=384) | **0.53** | 109.8 s | ~58.2 | 458 | faster than real time; 9/10 byte-exact; long clips (18–29 s) ~0.40; live streaming + VAD mode |
 | [Moonshine-tiny](src/models/moonshine-tiny/) | fp16 | 27M | Moonshine encoder-decoder (6 enc + 6 dec, d=288, RoPE, raw 16 kHz in — no mel stage) | **0.30** | 8.9 s | ~2.6 | 185 | 3 verification clips (2.6–3.6 s), one-shot process per clip incl. ~0.3 s TTFT, warm, measured 2026-07-07; token-exact vs PyTorch on all clips; clips ≤25 s (encoder cap 1024 frames) |
-| [TinyASR](src/models/tinyasr/) | fp16 | 66M | Zipformer transducer, beam 4 | **0.009** (Galaxy S25) | 10.8 s | 0.10 | 199 | en, es, it, pt; 0.012 on Galaxy S26, 0.05 on Galaxy A16, 0.19 on Galaxy A05s; same text as PyTorch on 20 of 20 clips on every phone; live mode; measured 2026-12-30, [34 phones](src/models/tinyasr/README.md) |
+| [TinyASR](src/models/tinyasr/) | 4 bits | 66M | Zipformer or Zapformer transducer, beam 4 | **0.006** (Galaxy S25) | 10.8 s | 0.07 | 121 | 73 languages in 38 packs, live; measured 2026-12-30, [34 phones](src/models/tinyasr/README.md) |
 
 ### Music generation
 
