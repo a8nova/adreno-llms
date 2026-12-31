@@ -14,7 +14,7 @@
     X(clEnqueueReadBuffer) X(clEnqueueCopyBuffer) X(clEnqueueFillBuffer) X(clFinish) X(clFlush)     \
     X(clGetEventProfilingInfo) X(clReleaseEvent) X(clReleaseKernel) X(clReleaseProgram)             \
     X(clReleaseCommandQueue) X(clReleaseContext) X(clGetKernelWorkGroupInfo) \
-    X(clEnqueueMarkerWithWaitList) X(clGetEventInfo)
+    X(clEnqueueMarkerWithWaitList)
 
 #define CL_DECL(f) static decltype(&::f) p_##f;
 CL_FUNCS(CL_DECL)
@@ -72,7 +72,6 @@ static bool cl_load() {
 #define clReleaseContext p_clReleaseContext
 #define clGetKernelWorkGroupInfo p_clGetKernelWorkGroupInfo
 #define clEnqueueMarkerWithWaitList p_clEnqueueMarkerWithWaitList
-#define clGetEventInfo p_clGetEventInfo
 
 #define CK(x)                                                                          \
     do {                                                                               \
