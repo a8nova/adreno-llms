@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> audio;
     std::string lang, weights = "weights", kernels = "kernels", enc_out;
     g_cache_dir = "kernel_cache";
-    int repeat = 1, beam = 4;
+    int repeat = 1, beam = 4, chunk = 0;
     bool stream = false;
     StreamOpts so;
     for (int i = 1; i < argc; i++) {
@@ -70,8 +70,9 @@ int main(int argc, char** argv) {
         else if (a == "--lang") lang = next();
         else if (a == "--stream") stream = true;
         else if (a == "--vad-threshold") so.vad = (float)atof(next().c_str());
-        else if (a == "--step-ms") so.step_ms = std::max(100, atoi(next().c_str()));
+        else if (a == "--step-ms") next();   // the app sends it for every model; here the chunk sets the pace
         else if (a == "--hangover-ms") so.hangover_ms = atoi(next().c_str());
+        else if (a == "--chunk") chunk = atoi(next().c_str());   // 16 or 32 encoder frames of 20 ms; without --stream: the recordings go through the live path
         else if (a == "--beam") beam = atoi(next().c_str());
         else if (a == "--repeat") repeat = std::max(1, atoi(next().c_str()));
         else if (a == "--weights") weights = next();
@@ -101,6 +102,8 @@ int main(int argc, char** argv) {
     CK(clFinish(q));
     fprintf(stderr, "[tinyasr] loaded in %.0f ms, %.1f MB of weights, encoder %dx%dx%d, beam %dx%dx%d\n", now_ms() - t_start, m.w.total / 1e6,
             g_enc.r, g_enc.lx, g_enc.ly, g_beam.r, g_beam.lx, g_beam.ly);
+    if (chunk && chunk != 16 && chunk != 32) DIE("--chunk must be 16 or 32");
+    if (chunk) m.chunk = chunk;
     if (stream) return run_stream(m, lid, so);
 
     for (const std::string& path : audio) {
@@ -108,14 +111,15 @@ int main(int argc, char** argv) {
         std::string text;
         for (int r = 0; r < repeat; r++) {
             const double t = now_ms(), secs = pcm.size() / 16000.0;
-            text = m.text(m.transcribe_long(pcm, lid));
+            text = m.text(chunk ? m.transcribe_chunks(pcm, lid, nullptr) : m.transcribe_long(pcm, lid));
             const double ms = now_ms() - t;
             fprintf(stderr, "BENCHMARK audio_s=%.2f total_ms=%.1f encoder_ms=%.1f beam_ms=%.1f rtf=%.4f peak_cpu_memory_mb=%ld\n", secs, ms,
                     m.enc_ms, m.beam_ms, ms / 1e3 / secs, peak_rss_mb());
         }
         if (!enc_out.empty()) {
             std::vector<float> e;
-            m.transcribe(pcm.data(), (int)pcm.size(), lid, &e);
+            if (chunk) m.transcribe_chunks(pcm, lid, &e);
+            else m.transcribe(pcm.data(), (int)pcm.size(), lid, &e);
             FILE* f = fopen(enc_out.c_str(), "wb");
             if (!f || fwrite(e.data(), 4, e.size(), f) != e.size() || fclose(f)) DIE("cannot write %s", enc_out.c_str());
         }

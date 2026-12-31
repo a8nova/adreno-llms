@@ -14,7 +14,8 @@
 #   pocket-tts  moonshine-tiny  depth-anything-v2-small  stable-audio-open-small
 #   functiongemma-270m-it  bonsai (Q1_0 1-bit; fetches 8B + 4B + 1.7B + tokenizer)
 #   bonsai-27b (Q1_0 1-bit VLM)  bonsai-2-5-27b (ternary Q2_0, 6.4 GB)
-#   magenta-realtime-2  lfm3-1-7b (Q4_0, 1.1 GB)  tinyasr
+#   magenta-realtime-2  lfm3-1-7b (Q4_0, 1.1 GB)
+#   tinyasr (--pack <name>: one of the 38 language packs in 4 bits, about 40 MB; without it en-es-it-pt in fp16)
 #
 # Per model, this fetches the base set the runtime needs:
 #   weights/model.fp16.bin
@@ -113,6 +114,7 @@ target="$1"
 shift
 
 QUANT="fp16"
+PACK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --quant)
@@ -122,6 +124,10 @@ while [ $# -gt 0 ]; do
     --quant=*)
       QUANT="${1#--quant=}"
       shift
+      ;;
+    --pack)
+      PACK="${2:-}"
+      shift 2
       ;;
     *)
       echo "ERROR: unknown arg '$1'" >&2
@@ -255,6 +261,18 @@ fetch_one() {
   fi
 
   # TinyASR: this port's own index, token table and language masks instead of the meta.json and tokenizer files
+  if [ "${model}" = "tinyasr" ] && [ -n "${PACK}" ]; then
+    echo ">>> tinyasr ${PACK} (4 bits, about 40 MB)"
+    local f
+    mkdir -p "${weights_dir}/${PACK}"
+    for f in model.int4.bin model.int4.idx tokens.bin mask.bin; do
+      echo "    ${f}"
+      curl --location --continue-at - --fail-with-body --progress-bar \
+           --retry 3 --retry-delay 5 \
+           --output "${weights_dir}/${PACK}/${f}" "${HF_BASE}/tinyasr/int4/${PACK}/${f}"
+    done
+    return 0
+  fi
   if [ "${model}" = "tinyasr" ]; then
     echo ">>> tinyasr (fp16, 130 MB)"
     local f

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build script for TinyASR (fp16), OpenCL.
+# Build script for TinyASR, OpenCL.
 # Cross-compiles for Android (arm64-v8a) via the NDK + CMake. Convention matches
 # src/models/bonsai-2-5-27b/scripts/build.sh.
 #

@@ -244,16 +244,17 @@ struct Scope {
     ~Scope() { for (auto& h : held) g_pool.idle.insert(h); }
 };
 
-// ---------------------------------------------------------------- weights (scripts/convert_weights.py)
+// ---------------------------------------------------------------- weights (scripts/convert_int4.py, convert_weights.py)
 struct Weights {
-    struct T { cl_mem m; size_t bytes; };
+    struct T { cl_mem m; size_t bytes; int bits; };   // bits per value
     std::map<std::string, T> t;
     std::map<std::string, std::string> cfg;
     std::map<std::string, std::vector<float>> host;   // the few small tensors the CPU prepares values from
     size_t total = 0;
 
     void load(const std::string& dir) {
-        const std::string idx = dir + "/model.fp16.idx", bin = dir + "/model.fp16.bin";
+        const std::string base = dir + (access((dir + "/model.int4.idx").c_str(), R_OK) == 0 ? "/model.int4" : "/model.fp16");
+        const std::string idx = base + ".idx", bin = base + ".bin";
         FILE* f = fopen(idx.c_str(), "r");
         if (!f) DIE("cannot open %s", idx.c_str());
         const int fd = open(bin.c_str(), O_RDONLY);
@@ -272,10 +273,13 @@ struct Weights {
             if (m == MAP_FAILED) DIE("mmap %s failed", name);
             const char* d = (const char*)m + (off - pg);
             const std::string n = name;
-            if (n.find("downsample") != std::string::npos || n.find("log_scale") != std::string::npos)
+            if (n.find("downsample") != std::string::npos || n.find("log_scale") != std::string::npos || n.find(".host") != std::string::npos)
                 host[n].assign((const float*)d, (const float*)(d + nb));
-            else
-                t[n] = {buf(nb, d), (size_t)nb};
+            else if (!strcmp(dt, "h32")) {   // small tensors: fp16 in the file, fp32 on the GPU
+                const std::vector<float> v((const __fp16*)d, (const __fp16*)(d + nb));
+                t[n] = {buf(nb * 2, v.data()), (size_t)nb * 2, 32};
+            } else
+                t[n] = {buf(nb, d), (size_t)nb, atoi(dt + 1)};
             munmap(m, len);
             total += nb;
         }
@@ -298,4 +302,5 @@ struct Weights {
         if (it == cfg.end()) DIE("missing config value %s", k.c_str());
         return atoi(it->second.c_str());
     }
+    int num(const std::string& k, int otherwise) const { return cfg.count(k) ? num(k) : otherwise; }
 };
